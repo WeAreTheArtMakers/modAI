@@ -41,7 +41,7 @@ def _parse(name, text):
     return symbols, imports
 
 
-def project_graph(workspace: Path, query: str, profile="guarded", *, limit=20):
+def project_graph(workspace: Path, query: str, profile="guarded", *, limit=20, full_edges=False):
     nodes = {}
     budget = 8_000_000
     scanned = 0
@@ -95,7 +95,7 @@ def project_graph(workspace: Path, query: str, profile="guarded", *, limit=20):
         row = nodes[name]
         if query:
             row["symbols"].sort(key=lambda s: s.partition("@")[0].casefold() not in words)
-        selected.append({"path": name, "imports": row["imports"][:10],
+        selected.append(row if full_edges else {"path": name, "imports": row["imports"][:10],
                          "used_by": row["used_by"][:10], "symbols": row["symbols"][:16]})
         if len(selected) >= limit:
             break

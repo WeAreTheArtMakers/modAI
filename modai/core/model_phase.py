@@ -17,6 +17,8 @@ class ModelPhase:
                 gen_kw: dict[str, Any] = {
                     "on_text": lambda text: self.events.emit("text_delta", text=text),
                 }
+                if self.budget:
+                    gen_kw["max_output_tokens"] = self.budget["output"]
                 if self._reduced_context_retry and self._runtime_reduced_ctx:
                     gen_kw["_reduced_context"] = True
                 response = self.runtime.generate(

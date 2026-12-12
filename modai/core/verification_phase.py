@@ -47,6 +47,16 @@ class VerificationPhase:
         return digest.hexdigest()
 
     def _verify(self) -> Any:
+        baseline = self.coding_tools.protected
+        if baseline is not None:
+            from modai.quality.independent import integrity
+            from modai.quality.project import VerificationReport
+            check = integrity(self.workspace, baseline)
+            if check.verdict == "FAIL":
+                report = VerificationReport("FAIL", [check], 0, sorted(self.coding_tools.mutated_paths))
+                self.session.append({"type": "verification", "report": report.as_dict()})
+                self.events.emit("verification_finished", **report.as_dict())
+                return report
         key = self._verification_key()
         cached = getattr(self, '_verification_cache', None)
         if (key and cached and cached[0] == key and cached[2].verdict == 'PASS'
@@ -118,7 +128,12 @@ class VerificationPhase:
                 report.checks.append(CheckResult("work_plan", "FAIL",
                     [f"required file is missing or empty: {name}" for name in missing]))
                 report.verdict = "FAIL"
-        if (self.coding_tools.checkpoints and report.verdict == "PASS"
+        if baseline is not None:
+            check = integrity(self.workspace, baseline)
+            report.checks.append(check)
+            if check.verdict == "FAIL":
+                report.verdict = "FAIL"
+        if (self.coding_tools.checkpoints and not self.independent and report.verdict == "PASS"
                 and any(c.verdict == "PASS" and c.name in {"pytest", "go test", "cargo test", "browser_quality",
                                                              "npm test", "pnpm test", "yarn test", "bun test"}
                         for c in report.checks)):

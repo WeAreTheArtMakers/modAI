@@ -23,6 +23,11 @@ def panel(state, run_id):
              f"turn {activity.get('turn', 0)} · {activity.get('event', '')} · {activity.get('tool', '')}",
              f"tokens · local {usage.get('local_tokens', 0)} · cloud {usage.get('cloud_tokens', 0)}",
              f"context {activity.get('total', '—')}/{activity.get('limit', '—')} · recall {activity.get('hits', 0)}"]
+    budget = activity.get("budget")
+    if budget:
+        lines.append(f"{budget['phase']} · output {budget['output']} · history {budget['history']} · "
+                     f"tool {budget['tool_excerpt']} · free {budget['free_percent']}% · "
+                     f"last {budget['previous_seconds']} s")
     if state.get("work_plan"):
         lines.append(" · ".join(f"{x.get('target',x['kind'])} {x['status']}" for x in state["work_plan"]))
     if state.get("cycles_used") or state.get("cycles_left"):

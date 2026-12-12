@@ -12,6 +12,7 @@ from pathlib import Path
 
 from modai.core.project_history import TESTS, decisions
 from modai.core.work_plan import FILE
+from modai.core.decisions import distill
 from modai.security import redact, sensitive_path
 
 
@@ -80,24 +81,22 @@ class Continuity:
                         ", ".join(c["name"] for c in checks if c["name"] in TESTS),
                         "tested" if good else state["status"], redact(failure)[:320], redact(remedy)))
 
-    def documents(self):
-        with closing(sqlite3.connect(self.path)) as db:
-            notes = db.execute("SELECT scope,note FROM notes ORDER BY rowid DESC LIMIT 16").fetchall()
-            fixes = db.execute("SELECT failure,remedy FROM evidence WHERE remedy != '' ORDER BY rowid DESC LIMIT 6").fetchall()
-        return ([f"{k}: {v}" for k, v in notes] + [f"{a} → {b}" for a, b in fixes]
-                + decisions(self.project)[::-1])[:32]
+    def documents(self, summary=None):
+        summary = summary or distill(self)
+        current = [f"{v['key']}: {v['text']}" for v in summary["current"]]
+        fixes = [f"{v['failure']} → {v['repair']}" for v in summary["remedies"]]
+        return (current[:8] + [f"{k}: {v}" for k, v in summary["notes"][:16]]
+                + fixes[:6] + decisions(self.project)[::-1])[:32]
 
-    def knowledge(self, query=""):
+    def knowledge(self, query="", summary=None):
+        summary_view = summary or distill(self)
         targets = set(FILE.findall(query))
         keys = words(query) - {"fix", "repair", "create", "update", "edit", "hata", "düzelt", "the", "and", "for"}
         def rank(value):
             exact = any(target in value.split(" · ", 1)[0].split(", ") for target in targets)
             return 100 * exact + len(words(value) & keys)
         with closing(sqlite3.connect(self.path)) as db:
-            notes = db.execute("SELECT scope,note FROM notes ORDER BY rowid DESC LIMIT 200").fetchall()
-            for target in sorted(targets)[:12]:
-                notes.extend(db.execute("SELECT scope,note FROM notes WHERE scope=? ORDER BY rowid DESC LIMIT 3",
-                                        ("module/" + target,)).fetchall())
+            notes = summary_view["notes"]
             records = db.execute("SELECT day,paths,checks,result,failure,remedy FROM evidence ORDER BY rowid DESC LIMIT 100").fetchall()
             rejected = db.execute("SELECT path,reason FROM rejected ORDER BY rowid DESC LIMIT 50").fetchall()
         daily, lessons, failures, modules = {}, [], [], {}
@@ -114,12 +113,17 @@ class Continuity:
                     lessons.append(f"{item} → {fix} · {tests} passed")
                 elif result != "tested":
                     failures.append(item)
+        for item in summary_view["remedies"]:
+            if item["observations"] > 1:
+                lessons.append(f"{item['failure']} → {item['repair']} · {item['observations']} observations")
         failures.extend(f"{path} · {reason}" for path, reason in rejected)
         def pick(items, n, targeted=False):
             if targeted and query:
                 items = [item for item in items if rank(item)]
             return list(dict.fromkeys(sorted(items, key=rank, reverse=True)))[:n]
-        return {"project": pick(decisions(self.project)[::-1], 5),
+        return {"conflicts": summary_view["conflicts"][:12],
+                "decisions": pick([f"{v['key']}@{v['revision']} {v['text']}" for v in summary_view["current"]], 8),
+                "project": pick(decisions(self.project)[::-1], 5),
                 "architecture": pick([v for k, v in notes if k == "architecture"], 5),
                 "module": pick([f"{k[7:]} · {v}" for k, v in notes if k.startswith("module/")]
                                + [f"{k} · {v}" for k, v in modules.items()], 6, targeted=True),

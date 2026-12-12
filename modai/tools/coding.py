@@ -40,6 +40,7 @@ class CodingTools:
         self.privacy_profile = privacy_profile
         self.mutated_paths: set[str] = set()
         self.checkpoints: Checkpoints | None = None
+        self.protected = None
         self.experience = None
         self.repair_examples = None
 
@@ -133,6 +134,8 @@ class CodingTools:
                 "truncated": len(output) > self.max_output_chars}
 
     def _atomic_write(self, target: Path, data: bytes) -> None:
+        if self.protected is not None and self._relative(target) in self.protected:
+            raise PermissionError("Protected test or configuration. Repair the implementation.")
         if self.checkpoints:
             self.checkpoints.before_write(target, data)
         example = ""

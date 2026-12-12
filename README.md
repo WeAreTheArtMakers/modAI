@@ -135,6 +135,80 @@ git apply --check "$PATCH"
 git apply "$PATCH"
 ```
 
+### Kararları izleyerek hata düzeltme
+
+Bir hesaplama kuralı değiştiğinde hangi dosyaları ve testleri incelemek gerekir? Aşağıdaki örnekte `test_billing.py`, `billing.py` dosyasını içe aktarıyor. Örnek komutları kendi projenin dosya adlarına uyarla.
+
+#### 1. Karar bağımlılık grafiği
+
+```bash
+modai --decision currency "Parayı tam sayı kuruş olarak sakla."
+modai --decision cart "İndirimleri negatif tutar olarak toplama kat." \
+  --affects billing.py --depends-on currency
+modai --impact currency
+```
+
+`currency → cart → billing.py → test_billing.py` zincirini incele. Güncellemek için aynı anahtarla tekrar `--decision` çalıştır. Belirtmediğin dosya ve üst karar bağlantıları korunur. Birden fazla yol veya üst karar için ilgili seçeneği tekrarla. Döngüsel bağlantılar reddedilir. `--impact` son beş eski sürümü, alt kararları, dosyaları ve olası testleri gösterir. `limited` alanı tarama sınırlarını bildirir. Python ile JS/TS içe aktarımları statik olarak çözümlenir. Dinamik bağlantılar eksik kalabilir.
+
+Uzun bellek açıkken görevde geçen dosyaların içe aktardığı modüllere bağlı kararlar ve bunların üst kararları da aranır. Kodlayıcının kısa bellek bölümüne ilk üç eşleşme eklenir.
+
+#### 2. Bağımsız doğrulama ajanı
+
+Aşağıdaki düşük bellek ayarlarıyla güvenilir bir Git projesinde tek bir hatayla başla. LM Studio sunucusunu aç ve diğer modelleri boşalt. `--isolate` için temiz bir Git deposunun kökünde olmalısın.
+
+```bash
+modai --model lmstudio:google/gemma-4-e2b --mode solo --low-memory \
+  --num-ctx 6144 --model-max-output 512 --model-timeout 720 \
+  --isolate --protect-tests --independent-review --auto-rollback \
+  --autonomous --cycles 1 --max-hours 1 --allow-write \
+  "billing.py içindeki total fonksiyonunu düzelt. İki kalemden sonraki indirimler de toplama katılmalı. Testleri değiştirme ve doğrula."
+```
+
+Proje kontrolleri geçince aynı yerel model ayrı bir konuşmada görevi, ilgili kararları, değişen dosyaları ve kontrol sonuçlarını inceler. Yazıcının konuşmasını veya başarı iddiasını görmez. Araç kullanamaz. İkinci bir model yüklemez. Aynı model iki aşamada da benzer hatalar yapabilir. Bu nedenle kabul testleri önemlidir.
+
+Olumsuz, eksik veya okunamayan inceleme sonucu yama teslimini durdurur. İncelemeye sığmayan değişiklikleri daha küçük görevlere böl. İnceleme için değişen metin dosyalarının tamamı gönderilir. Toplam sınır bağlama göre en çok 10.000 bayttır. Kontrol sonuçlarını `modai --inspect-run RUN_ID` ile incele. Geri alma çalıştıysa sonuçlar `rollback.failed_checks` alanındadır.
+
+#### 3. Otomatik bellek birleştirme
+
+```bash
+modai --remember-module billing.py "rounding=half_even"
+modai --distill
+```
+
+Uzun bellek yeni bir görev hazırlarken tekrarları birleştirir, adlandırılmış kararların en güncel sürümünü seçer ve tekrarlanan başarılı onarımların sayısını çıkarır. Aynı kapsamda `alan=değer` veya `alan: değer` biçimindeki farklı değerler `conflicts` altında tutulur ve normal modül/mimari ipuçlarından çıkarılır. Serbest metinde her çelişkiyi algılayamaz. Ham kayıtlar silinmez. Sık değişen kurallar için sürümlü `--decision` kullan. Etkileşimli komutlar `/impact ANAHTAR` ve `/distill` ile aynı görünümleri açar.
+
+#### 4. Dinamik bağlam bütçesi
+
+`--low-memory` veya `--adaptive-resources` ile inceleme sırasında geçmişe ve araç çıktılarına daha fazla yer açılır. Uygulama sırasında üretim payı artabilir. Onarım sırasında geçerli hatalar önceliklidir. Kullanıcının yanıt sınırı korunur. `modai --live` görünümünde `output`, `history` ve `tool` alanları ilgili tur için hedeflenen token bütçelerini gösterir. Karakterlerden hesaplanan değerler yaklaşıktır.
+
+#### 5. Test bütünlüğü koruması
+
+`--protect-tests` başlangıçta tanınan testlerin ve yaygın proje yapılandırmalarının SHA-256 özetini alır. Ajanın dosya araçları bu dosyaları değiştiremez. Kontrollerden önce ve sonra, ayrıca bağımsız incelemenin ardından bütünlük yeniden denetlenir. Koruma mevcut dosyalarla sınırlıdır. Yeni testler eklenebilir. Özel test düzenlerini ve dış süreçlerin tüm etkilerini kapsamaz. Test betikleri makinenin izinleriyle çalıştığı için yalnızca güvendiğin projelerde kullan.
+
+#### 6. İki veya üç çözümü karşılaştırma
+
+```bash
+modai --model lmstudio:google/gemma-4-e2b --low-memory --mode solo \
+  --num-ctx 6144 --model-timeout 720 --alternatives 2 --allow-write \
+  "billing.py içindeki indirim hesaplamasını düzelt. Mevcut API aynı kalsın."
+```
+
+Adaylar aynı temiz Git sürümünden ayrı kopyalarda sırayla üretilir. Her aday farklı bir yaklaşım önerisi alır. Aynı çözüm birden çok kez çıkabilir. Test koruması ve dosya izolasyonu otomatik açılır. Geçerli bir proje testi veya tarayıcı kontrolü bulunmalıdır. Başarılı her yama başka bir temiz kopyaya uygulanır ve kontroller tekrarlanır. Geçenler arasında değişen satır sayısı, dosya sayısı ve yama boyutu sırasıyla karşılaştırılır. Sonuçtaki `selected.patch` önerilen yamadır. Kendiliğinden uygulanmaz. Son adayın klasöründeki `comparison.json` tüm sonuçları içerir. Her aday ek zaman ve disk alanı gerektirir. İlk denemede tek çözüm tercih et.
+
+#### 7. Uyarlanabilir kaynak yönetimi
+
+Düşük bellek modunda bu özellik otomatik çalışır. Diğer yerel çalıştırmalarda `--adaptive-resources` ile açabilirsin. Yüklemeden önce ölçülen kullanılabilir bellek düşükse bağlam hedefi düşürülür. Turlar arasında bellek, etkin takas, bağlam doluluğu ve son yanıt süresi izlenir. 90 saniyeyi aşan yanıtın ardından sonraki üretim bütçesi en çok 1.024 tokendir. Otomatik ayar, açık bir modeli tur ortasında yeniden yüklemez. Sistem ölçümleri yoksa sabit sınırlardan yararlanır. Uzun işlerde önce `modai --live`, kesintiden sonra `modai --inspect-run RUN_ID` kullan.
+
+#### 8. Uzun proje dayanıklılık deneyi
+
+MODAI kaynak deposunda çalıştır:
+
+```bash
+.venv/bin/python scripts/benchmark_continuity.py --tasks 1000
+```
+
+Bu tekrar üretilebilir deney, geçici bir projede 1–1.000 görev yürütür. Her 25 görevde bir üst karar yenilenir. Güncel kararın gelişi, yinelenen hatanın engellenmesi, gerçek dosya düzenlemeleri, korunan başlangıç dosyası ve ilk kaydın arşivden geri gelmesi ölçülür. Model yanıtları betikle üretilir. Bellek ölçümü yalnızca Python sürecine aittir. Gerçek model başarısını değerlendirmek için yukarıdaki Gemma görevini ve kendi proje testlerini kullan.
+
 ### Az bellekle güvenilir çalışma
 
 - `--low-memory` LM Studio için dinamik yüklemeyi ve uzun belleği açar, uygulamanın internet araştırmasını ve bulut kullanımını kapatır. Bir yanıta en fazla 2.048 token ayrılır. Proje betiklerinin ağ erişimi işletim sistemi düzeyinde engellenmez.
