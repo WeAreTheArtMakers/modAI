@@ -57,7 +57,7 @@ class VerificationPhase:
                 self.session.append({"type": "verification", "report": report.as_dict()})
                 self.events.emit("verification_finished", **report.as_dict())
                 return report
-        key = self._verification_key()
+        key = None if self.probes else self._verification_key()
         cached = getattr(self, '_verification_cache', None)
         if (key and cached and cached[0] == key and cached[2].verdict == 'PASS'
                 and time.monotonic() - cached[1] < 30):
@@ -120,6 +120,12 @@ class VerificationPhase:
                 self._visual_result = {'verdict': 'UNAVAILABLE',
                     'reason': self._visual_result.get('reason', 'No capable independent vision review was run')}
                 visual_check.details = dict(self._visual_result)
+        if self.probes:
+            from modai.quality.probes import run_cases
+            check = run_cases(self.workspace, self.probes, self.privacy_profile, self.allow_project_commands)
+            report.checks.append(check)
+            if check.verdict == "FAIL":
+                report.verdict = "FAIL"
         if self.work_plan:
             from modai.core.work_plan import missing_targets
             from modai.quality.project import CheckResult
@@ -134,7 +140,7 @@ class VerificationPhase:
             if check.verdict == "FAIL":
                 report.verdict = "FAIL"
         if (self.coding_tools.checkpoints and not self.independent and report.verdict == "PASS"
-                and any(c.verdict == "PASS" and c.name in {"pytest", "go test", "cargo test", "browser_quality",
+                and any(c.verdict == "PASS" and c.name in {"acceptance", "pytest", "go test", "cargo test", "browser_quality",
                                                              "npm test", "pnpm test", "yarn test", "bun test"}
                         for c in report.checks)):
             self.coding_tools.checkpoints.verified(self.coding_tools.mutated_paths)

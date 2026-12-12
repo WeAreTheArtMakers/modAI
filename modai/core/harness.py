@@ -176,6 +176,7 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
         self.adaptive_probe = None
         self.budget = {}
         self.last_latency = 0
+        self.probes = None
         self.independent = False
         self.deadline = None
         self.recalled = ""

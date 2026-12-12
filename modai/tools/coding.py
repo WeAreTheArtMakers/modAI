@@ -29,6 +29,27 @@ BOOTSTRAP_WRITE_TARGET_CHARS = 2500
 RESCUE_EVIDENCE_MAX_CHARS = 2500
 
 
+def unnumber_edit(text, old, new):
+    """Recognize an exact, complete read() rendering on both sides of an edit."""
+    before, after = old.split("\n"), new.split("\n")
+    number = before[0].partition(" | ")[0].strip()
+    if not number.isascii() or not number.isdigit() or len(number) > 7 or len(before) != len(after):
+        return old, new
+    start = int(number)
+    if start < 1:
+        return old, new
+    source = text.split("\n")[start-1:start-1+len(before)]
+    if len(source) != len(before):
+        return old, new
+    stripped = []
+    for n, line, old_line, new_line in zip(range(start, start+len(before)), source, before, after):
+        prefix = f"{n:>5} | "
+        if old_line != prefix + line or not new_line.startswith(prefix):
+            return old, new
+        stripped.append(new_line[len(prefix):])
+    return "\n".join(source), "\n".join(stripped)
+
+
 class CodingTools:
     def __init__(self, workspace: Path, policy: ToolPolicy, log_dir: Path,
                  max_output_chars: int = 12000, privacy_profile: str = "guarded") -> None:
@@ -214,6 +235,8 @@ class CodingTools:
         for index, edit in enumerate(edits):
             old = str(edit.get("old", "")).replace("\r\n", "\n")
             new = str(edit.get("new", "")).replace("\r\n", "\n")
+            if " | " in old and " | " in new and old not in normalized:
+                old, new = unnumber_edit(normalized, old, new)
             if not old:
                 raise ValueError(f"edit {index}: old text must not be empty")
             count = normalized.count(old)

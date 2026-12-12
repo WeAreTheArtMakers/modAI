@@ -48,9 +48,13 @@ from modai.core.project_history import TESTS, decisions, outcomes, performance, 
 from modai.core.graph import project_graph
 from modai.core.long_memory import LongMemory
 from modai.core.continuity import Continuity
+from modai.core.code_map import code_map
+from modai.core.reliability import report as reliability_report
+from modai.orchestration.task_queue import TaskQueue
 from modai.core.decisions import Decisions, distill
 from modai.orchestration.alternatives import compare
 from modai.core.budget import load_context
+from modai.quality.probes import ORACLES, compile_contract, challenge, run_cases
 from modai.quality.independent import snapshot as test_snapshot, finish_review
 from modai.core.work_plan import task_language, advance, work_plan
 from modai.models.semantic import semantic_search
@@ -389,6 +393,10 @@ class Orchestrator:
         self.low_memory = False
         self.decompose = False
         self.semantic = False
+        self.queue_bind = None
+        self.comparison_probes = None
+        self.accept_target = self.oracle = None
+        self.counterexamples = False
         self.independent = False
         self.protect_tests = False
         self.adaptive = False
@@ -1399,6 +1407,11 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
             state["work_plan"] = work_plan(task, get_workspace(), allowed, self.settings.privacy_profile)
         state["semantic"] = self.semantic
         state["isolated"] = self.isolate
+        if self.candidate and self.comparison_probes:
+            state["probes"] = self.comparison_probes
+        elif self.accept_target:
+            state["probes"] = compile_contract(get_workspace(), self.accept_target, task,
+                                               self.settings.privacy_profile, self.oracle, self.counterexamples)
         if self.candidate:
             state["strategy"] = self.candidate
             self.candidate_folder = run_dir
@@ -1413,6 +1426,8 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
                     state["task_sources"].append({"url": url, "ok": False, "error": str(exc)})
                     self.event("warn", self.t(f"Görev kaynağı okunamadı: {url}", f"Task reference failed: {url}"))
         self._save_state(run_dir, state)
+        if self.queue_bind:
+            self.queue_bind(run_dir)
         self.event("detail", f"ROUTE {route.mode} · {route.reason}")
         return self._execute_harness(run_dir, state, resume=False)
 
@@ -1560,7 +1575,7 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
         except KeyboardInterrupt:
             state.update(status="paused", phase="interrupted")
             raise
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, httpx.HTTPError) as exc:
             self._last_harness_status = "needs_attention"
             state.update(status="needs_attention", phase="needs_attention", final=redact(str(exc)))
             raise
@@ -1672,6 +1687,7 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
             reference_context="\n\n".join(str(item.get("content", "")) for item in state.get("task_sources", []) if item.get("ok")),
             event=lambda item: self._harness_event(run_dir, state, item),
         )
+        harness.probes = state.get("probes")
         harness.independent = bool(state.get("independent") and state.get("write_allowed"))
         harness.coding_tools.protected = state.get("test_baseline")
         if adaptive:
@@ -1702,7 +1718,9 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
                     harness.coding_tools.repair_examples = state.setdefault("repair_examples", {})
                 if not resume or not harness.session.path.exists():
                     summary = distill(book)
-                    knowledge = book.knowledge(state["task"], summary)
+                    trust = reliability_report(book, state["task"], get_workspace())
+                    knowledge = book.knowledge(state["task"], summary, trust)
+                    state["related_failures"] = [c["symptom"] for c in trust["clusters"] if c["count"] > 1][:3]
                     state["memory_conflicts"] = len(summary["conflicts"])
                     if state.get("semantic"):
                         try:
@@ -1713,6 +1731,8 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
                         except (OSError, RuntimeError, ValueError, httpx.HTTPError, KeyError, TypeError) as exc:
                             self.event("warn", f"Semantic search unavailable, using local history: {redact(str(exc))[:160]}")
                     hints = ["decision · " + r for r in state["decision_rules"][:3]]
+                    if state["related_failures"]:
+                        hints.append("Recurring failures · " + ", ".join(state["related_failures"])[:200])
                     if summary["conflicts"]:
                         hints.append("Conflicting settings omitted. Check current source: " +
                                      ", ".join(v["field"] for v in summary["conflicts"][:4]))
@@ -1733,6 +1753,33 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
         review_client = None
         review_runtime = None
         try:
+            if harness.probes and "initial_acceptance" not in state:
+                if not harness.allow_project_commands:
+                    raise ValueError("Acceptance requires project command permission")
+                state["phase"] = "acceptance"
+                self._save_state(run_dir, state)
+                if harness.probes["discover"]:
+                    self.event("score", "COUNTEREXAMPLES · " + state["model"])
+                    challenge(runtime, harness.probes, get_workspace(), self.settings.privacy_profile,
+                              harness._record_usage)
+                if self.candidate:
+                    self.comparison_probes = harness.probes
+                initial = run_cases(get_workspace(), harness.probes, self.settings.privacy_profile, True)
+                state["phase"] = "execute"
+                state["initial_acceptance"] = {"verdict": initial.verdict, "errors": initial.errors,
+                                               "details": initial.details}
+                if initial.details.get("failures") and harness.coding_tools.experience:
+                    state.update(failed_suites=["acceptance"], last_failure=redact(
+                        "acceptance " + " ".join(initial.errors))[:320], repair_examples={})
+                    harness.coding_tools.repair_examples = state["repair_examples"]
+                secure_atomic_text(run_dir / "acceptance.json", json.dumps(harness.probes, indent=2))
+                self._save_state(run_dir, state)
+                self.event("score", f"ACCEPTANCE · {initial.verdict} · {len(harness.probes['cases'])}")
+            if harness.probes:
+                examples = state["initial_acceptance"]["errors"][:2]
+                harness.project_memory = ("Acceptance target " + harness.probes["target"] + " · " +
+                    str(harness.probes["oracle"] or "explicit examples") + " · initial failures " +
+                    str(examples)[:380] + "\n" + harness.project_memory)
             if orchestra:
                 review_model = state.get("model_plan", {}).get("review")
                 if review_model:
@@ -1792,7 +1839,7 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
         if harness.archive:
             try:
                 if harness.coding_tools.experience:
-                    harness.coding_tools.experience.record(run_dir.name, state)
+                    harness.coding_tools.experience.record(run_dir.name, state, get_workspace())
                 harness.archive.sync(run_dir, result.status == "completed" and result.verification.get("verdict") == "PASS")
             except (OSError, sqlite3.Error) as exc:
                 self.event("warn", str(exc))
@@ -2985,6 +3032,10 @@ HELP_TR = """Komutlar:
   /remember KARAR          Yerel proje kararı ekle
   /memory                  Proje belleğini göster
   /recall SORGU            Uzun süreli bellekte ara
+  /trust-memory [SORGU]    Test kanıtları ve bellek puanları
+  /causes [SORGU]          Hata bağlantıları
+  /queue                   Görev kuyruğu
+  /code-map SORGU          İşleve göre kod araması
   /impact ANAHTAR          Karar bağımlılıkları ve etkilenen testler
   /distill                 Bellek özeti ve çelişkili ayarlar
   /knowledge [SORGU]       Kararlar, hatalar ve onarımlar
@@ -3025,6 +3076,10 @@ HELP_EN = """Commands:
   /remember DECISION       Save a local project decision
   /memory                  Show project memory
   /recall QUERY            Search long-term memory
+  /trust-memory [QUERY]    Memory scores and test evidence
+  /causes [QUERY]          Failure clusters
+  /queue                   Persistent task queue
+  /code-map QUERY          Search code by intent
   /impact KEY              Decision dependencies and affected tests
   /distill                 Consolidated memory and conflicting settings
   /knowledge [QUERY]       Decisions, failures and repairs
@@ -3315,6 +3370,17 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
         elif command == "/plan":
             print(json.dumps(work_plan(value, get_workspace(), True, orchestrator.settings.privacy_profile),
                              ensure_ascii=False, indent=2))
+        elif command in {"/causes", "/trust-memory", "/queue", "/code-map"}:
+            profile = orchestrator.settings.privacy_profile
+            if command == "/queue":
+                data = list(TaskQueue(get_workspace(), profile, RUNS).jobs())
+            elif command == "/code-map":
+                data = code_map(get_workspace(), value, profile)
+            else:
+                data = reliability_report(Continuity(LongMemory(get_workspace(), profile), get_workspace(), profile), value, dependencies=command == "/causes")
+                if command == "/causes":
+                    data = data["clusters"]
+            print(json.dumps(data, ensure_ascii=False, indent=2))
         elif command in {"/impact", "/distill"}:
             try:
                 archive = LongMemory(get_workspace(), orchestrator.settings.privacy_profile)
@@ -3688,6 +3754,17 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="MODAI persistent local coding and agent harness")
     parser.add_argument("task", nargs="*", help="Görev; verilmezse ok tuşlu ana sayfa açılır")
+    queue = parser.add_mutually_exclusive_group()
+    queue.add_argument("--enqueue", action="store_true", help="Görevi proje kuyruğuna kaydet")
+    queue.add_argument("--queue", action="store_true", help="Kalıcı görev kuyruğunu göster")
+    queue.add_argument("--queue-run", type=int, metavar="N", help="Sıradaki en fazla N görevi ayrı Git kopyalarında çalıştır")
+    queue.add_argument("--queue-skip", metavar="ID", help="Kuyruktaki görevi atla, dosyaları koru")
+    parser.add_argument("--trust-memory", nargs="?", const="", metavar="QUERY", help="Bellek güvenilirliği ve test kanıtları")
+    parser.add_argument("--causes", nargs="?", const="", metavar="QUERY", help="Tekrarlayan hata, dosya ve onarım bağlantıları")
+    parser.add_argument("--code-map", metavar="QUERY", help="İşleve göre yerel kaynak kod araması")
+    parser.add_argument("--acceptance", metavar="FILE.py:FUNCTION", help="Görevden sabit Python kabul örnekleri çıkar")
+    parser.add_argument("--oracle", choices=sorted(ORACLES), help="Beklenen çıktıyı hesaplayan yerel kural")
+    parser.add_argument("--counterexamples", action="store_true", help="Yerel ajanla ek sınır girdileri üret")
     parser.add_argument("--distill", action="store_true", help="Bellekteki tekrarları, çelişkileri ve güncel kararları göster")
     parser.add_argument("--alternatives", type=int, choices=(2, 3), help="Sırayla izole çözümler üret, yamaları yeniden test et")
     parser.add_argument("--decision", nargs=2, metavar=("KEY", "TEXT"), help="Sürümlü proje kararı kaydet")
@@ -3774,8 +3851,27 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         settings = load_settings()
+        if args.queue_run is not None:
+            if not args.allow_write or not 1 <= args.queue_run <= 100 or args.task or args.resume is not None:
+                raise ValueError("Use --queue-run N --allow-write (1–100), without a new task or --resume")
+            args.isolate = args.protect_tests = args.long_memory = True
+            settings.internet_enabled = settings.cloud_enabled = False
+        if args.queue_run is not None and (args.alternatives or args.acceptance or args.allow_cloud):
+            raise ValueError("Configure acceptance when adding the task to the local queue")
+        if args.enqueue and (args.alternatives or args.resume is not None or args.read_only):
+            raise ValueError("Enqueue a single new coding task")
+        if (args.counterexamples or args.oracle) and not args.acceptance:
+            raise ValueError("Specify --acceptance FILE.py:FUNCTION")
+        if args.acceptance:
+            if args.resume is not None or not args.task:
+                raise ValueError("Acceptance cases are frozen on a new task. Resume without --acceptance.")
+            args.protect_tests = True
         if (args.affects or args.depends_on) and not args.decision:
             raise ValueError("--affects and --depends-on require --decision KEY TEXT")
+        if args.enqueue and args.task == ["doctor"]:
+            raise ValueError("doctor is a diagnostic command")
+        if args.enqueue and not args.task:
+            raise ValueError("Provide a task with --enqueue")
         if args.alternatives:
             if not args.task or not args.allow_write or args.read_only or args.resume is not None:
                 raise ValueError("--alternatives needs a new task and --allow-write")
@@ -3860,6 +3956,8 @@ def main(argv: list[str] | None = None) -> int:
         orchestrator.forced_skills = args.skill[:3]
         orchestrator.explicit_model = bool(args.model)
         orchestrator.low_memory = args.low_memory
+        orchestrator.accept_target, orchestrator.oracle = args.acceptance, args.oracle
+        orchestrator.counterexamples = args.counterexamples
         orchestrator.independent = args.independent_review
         orchestrator.protect_tests = args.protect_tests
         orchestrator.adaptive = args.adaptive_resources
@@ -3879,7 +3977,33 @@ def main(argv: list[str] | None = None) -> int:
             if value is not None:
                 setattr(orchestrator.settings, name, value)
         orchestrator.settings.validate()
-        if args.distill:
+        if args.enqueue or args.queue or args.queue_skip or args.queue_run is not None:
+            queue = TaskQueue(get_workspace(), settings.privacy_profile, RUNS)
+            if args.enqueue:
+                task = " ".join(args.task)
+                if args.acceptance:
+                    compile_contract(get_workspace(), args.acceptance, task, settings.privacy_profile,
+                                     args.oracle, args.counterexamples)
+                data = queue.add(task, dict(target=args.acceptance, oracle=args.oracle,
+                                           counterexamples=args.counterexamples, independent=args.independent_review))
+            elif args.queue_run is not None:
+                data = queue.drain(orchestrator, args.queue_run)
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+                return int(any(job["status"] != "completed" for job in data))
+            elif args.queue_skip:
+                data = queue.skip(args.queue_skip)
+            else:
+                data = list(queue.jobs())
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        elif args.trust_memory is not None or args.causes is not None:
+            archive = LongMemory(get_workspace(), settings.privacy_profile)
+            book = Continuity(archive, get_workspace(), settings.privacy_profile)
+            data = reliability_report(book, args.causes or args.trust_memory or "", dependencies=args.causes is not None)
+            print(json.dumps(data["clusters"] if args.causes is not None else data, ensure_ascii=False, indent=2))
+        elif args.code_map is not None:
+            print(json.dumps(code_map(get_workspace(), args.code_map, settings.privacy_profile,
+                                      settings if args.semantic else None, ui.event), ensure_ascii=False, indent=2))
+        elif args.distill:
             archive = LongMemory(get_workspace(), settings.privacy_profile)
             print(json.dumps(distill(Continuity(archive, get_workspace(), settings.privacy_profile)),
                              ensure_ascii=False, indent=2))
@@ -3937,6 +4061,7 @@ def main(argv: list[str] | None = None) -> int:
                 'workspace': state.get('workspace'), 'usage': state.get('usage'),
                 'checkout': state.get('checkout'), 'patch': state.get('patch'),
                 'cycles_used': state.get('cycles_used', 0), 'cycles_left': state.get('cycles_left', 0),
+                'initial_acceptance': state.get('initial_acceptance'),
                 'decision_rules': state.get('decision_rules'), 'memory_conflicts': state.get('memory_conflicts'),
                 'independent_review': state.get('independent'), 'protected_files': len(state.get('test_baseline', {})),
                 'strategy': state.get('strategy'),
@@ -3986,7 +4111,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             command_shell(orchestrator, ui)
         return 0
-    except (OSError, RuntimeError, ValueError, TimeoutError, json.JSONDecodeError, sqlite3.Error) as exc:
+    except (OSError, RuntimeError, ValueError, TimeoutError, json.JSONDecodeError, sqlite3.Error, httpx.HTTPError) as exc:
         print(f"HATA: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

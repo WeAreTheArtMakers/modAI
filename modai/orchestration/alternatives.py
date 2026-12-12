@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from modai.core.project_history import TESTS
+from modai.orchestration.diversity import structure
 from modai.orchestration.durable import git, isolated_copy
 from modai.quality.independent import integrity
 from modai.quality.project import ProjectVerifier
@@ -41,14 +42,18 @@ def evaluate(source, folder, state, base, profile, trusted):
         tools = CodingTools(root, ToolPolicy(Capabilities(test=trusted)), folder / "replay", privacy_profile=profile)
         verifier = ProjectVerifier(root, state["task"], tools.bash, True, trusted, profile)
         result = verifier.verify(state["changed_paths"])
+        if state.get("probes"):
+            from modai.quality.probes import run_cases
+            result.checks.append(run_cases(root, state["probes"], profile, trusted))
         passed = {c.name for c in result.checks if c.verdict == "PASS"}
         if (result.verdict != "PASS" or not suites <= passed or
                 integrity(root, state["test_baseline"]).verdict != "PASS"):
             return {"eligible": False, "reason": "Clean replay failed"}
+        shape, hints = structure(root, state["changed_paths"])
         stats = git(root, "diff", "--cached", "--numstat", "--no-renames", "HEAD").splitlines()
         lines = sum(int(n) for row in stats for n in row.split(b"\t")[:2])
     return dict(eligible=True, lines=lines, files=len(stats), size=patch.stat().st_size,
-                patch=str(patch), suites=sorted(suites))
+                patch=str(patch), suites=sorted(suites), structure=shape, constructs=hints)
 
 
 def compare(agent, source, task, count):
@@ -57,13 +62,18 @@ def compare(agent, source, task, count):
     base = git(source, "rev-parse", "HEAD").decode().strip()
     if git(source, "status", "--porcelain").strip():
         raise ValueError("Alternative comparison needs a clean Git repository")
-    rows = []
+    rows, seen = [], {}
+    strategies = list(STRATEGIES[:count])
     agent.comparison_deadline = time.monotonic() + agent.settings.max_hours * 3600
     try:
-        for i, strategy in enumerate(STRATEGIES[:count], 1):
+        for i, strategy in enumerate(strategies, 1):
             if time.monotonic() >= agent.comparison_deadline:
                 break
-            agent.event("score", f"CANDIDATE · {i}/{count}")
+            if seen:
+                used = list(dict.fromkeys(h for row in rows for h in row.get("constructs", [])))
+                strategy += (" Previous candidates used these constructs: " + ", ".join(used[:10]) +
+                             ". Seek a different algorithm if equally correct. Avoid cosmetic variation.")
+            agent.event("score", f"CANDIDATE · {i}/{len(strategies)}")
             agent.candidate = strategy
             agent.candidate_folder = None
             try:
@@ -77,13 +87,19 @@ def compare(agent, source, task, count):
             finally:
                 agent.change_workspace(source)
             row.update(strategy=strategy, run=agent.candidate_folder.name if agent.candidate_folder else None)
+            if row.get("structure"):
+                prior = seen.setdefault(row["structure"], row["run"])
+                if prior != row["run"]:
+                    row["duplicate_of"] = prior
+                    if i == count and len(seen) == 1 and all(r.get("eligible") for r in rows):
+                        strategies.append("Try a distinct algorithm, such as an explicit loop or a different decomposition.")
             rows.append(row)
             if row.get("reason") in ("paused", "aborted"):
                 break
     finally:
-        agent.candidate = agent.comparison_deadline = None
+        agent.candidate = agent.comparison_deadline = agent.comparison_probes = None
     best = min((r for r in rows if r["eligible"]), key=lambda r: (r["lines"], r["files"], r["size"]), default=None)
-    summary = {"base": base, "candidates": rows, "selected": best}
+    summary = {"distinct_structures": len(seen), "base": base, "candidates": rows, "selected": best}
     if agent.candidate_folder:
         path = agent.candidate_folder / "comparison.json"
         summary["report"] = str(path)

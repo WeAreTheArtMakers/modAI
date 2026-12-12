@@ -12,7 +12,8 @@ from pathlib import Path
 
 from modai.core.project_history import TESTS, decisions
 from modai.core.work_plan import FILE
-from modai.core.decisions import distill
+from modai.core.decisions import Decisions, distill
+from modai.core.reliability import record_support, report, stamps
 from modai.security import redact, sensitive_path
 
 
@@ -30,12 +31,15 @@ class Continuity:
         self.path, self.project, self.profile = archive.path, project, profile
         with closing(sqlite3.connect(self.path)) as db:
             db.executescript("""
+            CREATE TABLE IF NOT EXISTS origins(run TEXT PRIMARY KEY, hashes TEXT);
+            CREATE TABLE IF NOT EXISTS support(run TEXT, rule TEXT, ok INTEGER, day TEXT, PRIMARY KEY(run,rule));
             CREATE TABLE IF NOT EXISTS notes(scope TEXT, note TEXT, UNIQUE(scope, note));
             CREATE TABLE IF NOT EXISTS rejected(signature TEXT PRIMARY KEY, path TEXT, reason TEXT);
             CREATE TABLE IF NOT EXISTS evidence(
               run TEXT PRIMARY KEY, day TEXT, model TEXT, paths TEXT, checks TEXT, result TEXT,
               failure TEXT, remedy TEXT);
             """)
+        Decisions(self)
 
     def remember(self, scope, note):
         note = redact(" ".join(note.split()))
@@ -61,7 +65,7 @@ class Continuity:
             db.execute("INSERT OR REPLACE INTO rejected VALUES (?,?,?)", (key, name, redact(reason)[:160]))
             db.execute("DELETE FROM rejected WHERE rowid NOT IN (SELECT rowid FROM rejected ORDER BY rowid DESC LIMIT 500)")
 
-    def record(self, run, state):
+    def record(self, run, state, root=None):
         checks = state.get("verification", {}).get("checks", [])
         good = (state.get("status") == "completed" and state["verification"]["verdict"] == "PASS"
                 and any(c["name"] in TESTS and c["verdict"] == "PASS" for c in checks))
@@ -76,6 +80,7 @@ class Continuity:
         learned = good and failure and set(state.get("failed_suites", [])) <= passed
         remedy = " | ".join(f"{p} {v}" for p, v in changes.items() if p in paths)[:500] if learned else ""
         with closing(sqlite3.connect(self.path)) as db, db:
+            record_support(db, run, state, good, stamps(root or self.project, paths, self.profile))
             db.execute("INSERT OR REPLACE INTO evidence VALUES (?,?,?,?,?,?,?,?)",
                        (run, date.today().isoformat(), state["model"], json.dumps(paths),
                         ", ".join(c["name"] for c in checks if c["name"] in TESTS),
@@ -84,12 +89,14 @@ class Continuity:
     def documents(self, summary=None):
         summary = summary or distill(self)
         current = [f"{v['key']}: {v['text']}" for v in summary["current"]]
-        fixes = [f"{v['failure']} → {v['repair']}" for v in summary["remedies"]]
+        trust = report(self)
+        fixes = [f"{v['failure']} → {v['remedy']}" for v in trust["repairs"] if v["valid"] is not False]
         return (current[:8] + [f"{k}: {v}" for k, v in summary["notes"][:16]]
                 + fixes[:6] + decisions(self.project)[::-1])[:32]
 
-    def knowledge(self, query="", summary=None):
+    def knowledge(self, query="", summary=None, reliability=None):
         summary_view = summary or distill(self)
+        trust = reliability or report(self, query)
         targets = set(FILE.findall(query))
         keys = words(query) - {"fix", "repair", "create", "update", "edit", "hata", "düzelt", "the", "and", "for"}
         def rank(value):
@@ -109,13 +116,12 @@ class Continuity:
                 modules.setdefault(path, f"{day} {result} {tests}")
             if failure:
                 item = f"{', '.join(paths[:3])} · {failure}"
-                if fix:
-                    lessons.append(f"{item} → {fix} · {tests} passed")
-                elif result != "tested":
+                if not fix and result != "tested":
                     failures.append(item)
-        for item in summary_view["remedies"]:
-            if item["observations"] > 1:
-                lessons.append(f"{item['failure']} → {item['repair']} · {item['observations']} observations")
+        for item in trust["repairs"]:
+            if item["valid"] is not False:
+                lessons.append(f"{', '.join(item['paths'][:3])} · {item['failure']} → {item['remedy']} · "
+                               f"tested {item['observed']} · score {item['score']}")
         failures.extend(f"{path} · {reason}" for path, reason in rejected)
         def pick(items, n, targeted=False):
             if targeted and query:

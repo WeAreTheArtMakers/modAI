@@ -10,7 +10,7 @@ from statistics import median
 from modai.security import redact, secure_atomic_text, sensitive_path
 
 
-TESTS = {"pytest", "go test", "cargo test", "browser_quality", "npm test", "pnpm test", "yarn test", "bun test"}
+TESTS = {"acceptance", "pytest", "go test", "cargo test", "browser_quality", "npm test", "pnpm test", "yarn test", "bun test"}
 
 
 def _notes_path(workspace: Path) -> Path:

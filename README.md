@@ -135,6 +135,98 @@ git apply --check "$PATCH"
 git apply "$PATCH"
 ```
 
+### Küçük modellerle hatayı kanıtlama ve kesilen işleri sürdürme
+
+Örnek senaryoda `billing.py` içindeki `total(items)` iki kalemi doğru topluyor. Üçüncü kalem bir indirim olduğunda onu atlıyor. Var olan testler yalnızca iki kalem gönderdiği için hata gözden kaçıyor.
+
+#### Karşı örnek üreten ajan ve otomatik kabul testleri
+
+Güvendiğin temiz bir Git projesinde LM Studio sunucusunu aç. Makinede başka bir model çalışmıyorsa aşağıdaki komut Gemma'yı tek örnek olarak yükler.
+
+```bash
+modai --mode solo --model lmstudio:google/gemma-4-e2b \
+  --low-memory --num-ctx 4096 --model-max-output 512 --model-timeout 720 \
+  --isolate --allow-write --acceptance billing.py:total --oracle sum \
+  --counterexamples "billing.py içindeki total fonksiyonu bütün kalemleri toplamalı. Testleri değiştirme."
+```
+
+1. MODAI seçtiğin kurala göre altı sınır örneği hazırlar. `--counterexamples` ayrı, araçsız bir yerel model çağrısıyla ek girdi ister. Modelin önerdiği sayı dizisinin biçimi denetlenir. Beklenen değeri yerel kural hesaplar.
+2. Kod değişmeden önce örnekler çalışır. Koşu klasöründe `acceptance.json` saklanır. Başlangıçtaki FAIL onarılacak davranışı gösterir. Örneğin `[1, 2, 3, 4]` için sonuç 3 ise beklenen 10 değeri yazıcıya iletilir.
+3. Sabit örnekler sonraki doğrulamalarda, görevi sürdürürken ve alternatif yamalar temiz kopyada sınanırken tekrar kullanılır. Yeni geçerli girdi üretilemezse işlem durur. `modai --resume RUN_ID` ile yeniden dene.
+4. `modai --inspect-run RUN_ID` içindeki `initial_acceptance` ve son `verification.checks` sonuçlarını karşılaştır. `source` alanı görev örneği için `task`, yerel sınır örneği için `boundary`, model girdisi için `agent` olur.
+
+| Kural | Beklenen Python davranışı |
+| --- | --- |
+| `sum` | Tek tam sayı listesinin toplamı |
+| `gap` | İki tam sayı arasındaki mutlak fark |
+| `sorted` | Artan sırada yeni liste |
+| `reverse` | Ters sırada yeni liste |
+| `unique` | İlk görülme sırasını koruyarak tekrarları kaldırma |
+
+Daha az model çağrısı için `--counterexamples` seçeneğini çıkar. Kendi iş kuralın için `--oracle` yerine ayrı satırlarda açık girdi ve sonuçlar da verebilirsin.
+
+```bash
+modai --model lmstudio:google/gemma-4-e2b --low-memory --num-ctx 4096 \
+  --isolate --allow-write --acceptance fees.py:fee \
+  "fees.py içindeki ücret hesabını düzelt.
+fee(0) == 0
+fee(120) == 12"
+```
+
+Bu sürüm, dosyadan doğrudan içe aktarılabilen senkron Python fonksiyonlarını destekler. Açık örneklerde sabit sayılar (tam sayı), metin, mantıksal değer, None ve kısa listeler kullanılabilir. Projenin kendi kodu ayrı bir Python sürecinde 12 saniye zaman aşımıyla çalışır. Bu işlem işletim sistemi seviyesinde yalıtım sağlamaz. Güvenmediğin proje kodunu çalıştırma. Kabul örnekleri ek kontroldür, bütün olası girdileri kapsamaz.
+
+#### Bellek güvenilirliği ve tekrarlayan hata bağlantıları
+
+```bash
+modai --trust-memory "billing.py"
+modai --causes "billing.py"
+modai --knowledge "billing.py"
+```
+
+Uzun bellek açıkken süit sonuçları, düzenlenen dosyaların içerik özetleri ve görevle ilişkilendirilen karar sürümleri kaydedilir. `--trust-memory` güncel kararları ve son 500 hata kaydından gelen ilgili onarımları sıralar. Güncel sürüm veya doğrulanabilen içerik eşleşmesi 35 puan, başarılı gözlem başına 10 puan (en çok 40), son doğrulamanın güncelliği en çok 25 puan getirir. Güncellik her hafta bir puan azalır. Puan sıralama içindir. Bir testin geçmesi, ilgili kararın doğruluğunu tek başına kanıtlamaz.
+
+İçeriği değişmiş dosyanın eski onarımı en fazla 20 puan alır ve yapılandırılmış çözüm ipuçlarından çıkarılır. Ayrı kopyada çalışılmışsa yama uygulanana kadar özgün dosya farklı görünebilir. `valid: null` eski kayıt veya içerik özeti bütçesi nedeniyle eşleşmenin doğrulanamadığını belirtir. Ham oturum alıntıları yine geçmiş bilgiler içerebilir.
+
+`--causes` benzer hata iletilerini gruplar. Koşu kimlikleri, dosyalar, geçmişte testten geçen onarımlar ve ortak kod bağımlılıkları üzerinden incelemeye nereden başlayacağını gösterir. Ortak bağımlılık yalnızca bir ipucudur. Gerçek nedeni yeniden üreterek doğrula.
+
+#### Anlamsal kod haritası ve farklı çözüm arama
+
+```bash
+modai --code-map "tutar hesapla"
+modai --semantic --code-map "calculate the shopping basket amount"
+```
+
+İlk komut isimler, açıklamalar, kısa kod parçaları ve Türkçe/İngilizce kavramlarla arama yapar. İkincisi LM Studio'daki Nomic modelini kullanarak en fazla 32 adayı anlam benzerliğine göre yeniden sıralar. Model kullanılamazsa yerel sözcük araması sürer. Sonuçta dosya, satır, sembol ve arama yöntemi görünür. Tarama Python, JS ve TS ailesiyle ve proje grafiğinin sınırlarıyla kısıtlıdır.
+
+`--alternatives 2` veya `--alternatives 3` önceki adayların kullandığı yapıları sonraki yazıcıya bildirir. Python için yorum, biçim ve belge dizgesi farkları ayıklanarak sözdizimi ağacı karşılaştırılır. Diğer dosyalar bayt düzeyinde karşılaştırılır. Başarılı adayların aynı yapıyı tekrar ettiği saptanırsa süre elverdiğince en çok bir ek deneme yapılır. Bu yüzden iki aday isteği üç çalıştırma gerektirebilir. `comparison.json` içinde `distinct_structures` ve varsa `duplicate_of` alanlarına bak. Farklı kod yapıları aynı algoritmayı kullanabilir.
+
+#### Kalıcı görev kuyruğu
+
+```bash
+modai --enqueue --acceptance billing.py:total --oracle sum "billing.py toplam hesabını düzelt."
+modai --enqueue --independent-review "receipt.py biçimlendirme hatasını düzelt."
+modai --queue
+modai --queue-run 1 --allow-write --low-memory --num-ctx 4096 \
+  --model lmstudio:google/gemma-4-e2b --model-timeout 720
+```
+
+Görevler proje ve gizlilik profiline göre `~/.modai/projects/` altında saklanır. `--enqueue` model yüklemez. Kabul ve inceleme ayarlarını ekleme sırasında, model ve kaynak ayarlarını çalıştırma sırasında belirt. Görev metni diskte açık yazı olarak tutulur. Gizli bilgi ekleme.
+
+Kuyruk tek bir ön plan çalışanıyla sırayla ilerler. Her görev kendi Git kopyasını ve yamasını üretir. Önceki yama sonraki göreve otomatik uygulanmaz. Birbirine bağlı işler için önce ilk yamayı incele, uygulayıp kaydet ve sonra yeni görevi ekle. Bilgisayar yeniden başlarsa aynı `--queue-run` komutunu çalıştır. Kayıtlı koşu varsa aynı kimlikle sürdürülür. Yazma yetkisi yeniden açıkça verilir. Sistem kendiliğinden başlamaz. Duraklama, doğrulama hatası veya değişmiş HEAD kuyruğu durdurur. `modai --queue-skip GÖREV_KİMLİĞİ` bir işi dosyalarını silmeden atlar.
+
+Etkileşimli ekranda `/queue`, `/trust-memory`, `/causes` ve `/code-map` ile sonuçları görüntüleyebilirsin.
+
+#### Gerçek modelle kademeli kodlama deneyi
+
+MODAI kaynak deposunda LM Studio ve `lms` ile çalıştır.
+
+```bash
+.venv/bin/python scripts/benchmark_live.py --tasks 10 --report /tmp/modai-expressions.json
+.venv/bin/python scripts/benchmark_live.py --tasks 100 --report /tmp/modai-expressions.json
+```
+
+10, 25, 50 ve 100 görev eşiklerinde birikimli sonuç alınır. Aynı rapor dosyasıyla son kaydedilen gruptan sürer. Tek bir Gemma 4 E2B örneği 4.096 bağlamla en fazla on küçük Python ifade görevini bir çağrıda yanıtlar. Her ifade altı farklı girdiyle, izin verilen işlemleri yorumlayan sınırlı bir değerlendiricide sınanır. Üretilen metin Python kodu olarak çalıştırılmaz. Bu deney kod üretme doğruluğunu ve yanıt sürelerini ölçer. Tam depo onarımını ölçmek için ayrıca gerçek proje testlerini ve izole yama akışını kullan.
+
 ### Kararları izleyerek hata düzeltme
 
 Bir hesaplama kuralı değiştiğinde hangi dosyaları ve testleri incelemek gerekir? Aşağıdaki örnekte `test_billing.py`, `billing.py` dosyasını içe aktarıyor. Örnek komutları kendi projenin dosya adlarına uyarla.
@@ -193,7 +285,7 @@ modai --model lmstudio:google/gemma-4-e2b --low-memory --mode solo \
   "billing.py içindeki indirim hesaplamasını düzelt. Mevcut API aynı kalsın."
 ```
 
-Adaylar aynı temiz Git sürümünden ayrı kopyalarda sırayla üretilir. Her aday farklı bir yaklaşım önerisi alır. Aynı çözüm birden çok kez çıkabilir. Test koruması ve dosya izolasyonu otomatik açılır. Geçerli bir proje testi veya tarayıcı kontrolü bulunmalıdır. Başarılı her yama başka bir temiz kopyaya uygulanır ve kontroller tekrarlanır. Geçenler arasında değişen satır sayısı, dosya sayısı ve yama boyutu sırasıyla karşılaştırılır. Sonuçtaki `selected.patch` önerilen yamadır. Kendiliğinden uygulanmaz. Son adayın klasöründeki `comparison.json` tüm sonuçları içerir. Her aday ek zaman ve disk alanı gerektirir. İlk denemede tek çözüm tercih et.
+Adaylar aynı temiz Git sürümünden ayrı kopyalarda sırayla üretilir. Her aday farklı bir yaklaşım önerisi alır. Aynı çözüm birden çok kez çıkabilir. Test koruması ve dosya izolasyonu otomatik açılır. Geçerli bir proje testi, kabul testi veya tarayıcı kontrolü bulunmalıdır. Başarılı her yama başka bir temiz kopyaya uygulanır ve kontroller tekrarlanır. Geçenler arasında değişen satır sayısı, dosya sayısı ve yama boyutu sırasıyla karşılaştırılır. Sonuçtaki `selected.patch` önerilen yamadır. Kendiliğinden uygulanmaz. Son adayın klasöründeki `comparison.json` tüm sonuçları içerir. Her aday ek zaman ve disk alanı gerektirir. İlk denemede tek çözüm tercih et.
 
 #### 7. Uyarlanabilir kaynak yönetimi
 

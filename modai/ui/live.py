@@ -28,6 +28,10 @@ def panel(state, run_id):
         lines.append(f"{budget['phase']} · output {budget['output']} · history {budget['history']} · "
                      f"tool {budget['tool_excerpt']} · free {budget['free_percent']}% · "
                      f"last {budget['previous_seconds']} s")
+    if state.get("initial_acceptance"):
+        details = state["initial_acceptance"]["details"]
+        lines.append(f"acceptance · initial {state['initial_acceptance']['verdict']} · "
+                     f"cases {details['count']} · agent {details['proposed']}")
     if state.get("work_plan"):
         lines.append(" · ".join(f"{x.get('target',x['kind'])} {x['status']}" for x in state["work_plan"]))
     if state.get("cycles_used") or state.get("cycles_left"):
