@@ -66,7 +66,14 @@ class Settings:
 
     lmstudio_host: str = "http://127.0.0.1:1234"
 
+    auto_model: bool = False
+    fallback_model: str = ""
+    review_model: str = ""
+
     def validate(self) -> None:
+        if not isinstance(self.auto_model, bool) or not all(
+                isinstance(value, str) for value in (self.fallback_model, self.review_model)):
+            raise ValueError("Invalid local model routing settings")
         if self.privacy_profile not in PRIVACY_PROFILES:
             raise ValueError('privacy_profile must be guarded, strict or legacy')
         if self.cloud_billing_tier not in {'unknown', 'free', 'paid'}:

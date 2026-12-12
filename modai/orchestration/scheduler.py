@@ -104,6 +104,7 @@ class LocalInferenceScheduler:
                  minimum_free_percent: int = 12) -> None:
         self.runtime = runtime
         self.provider = runtime.provider
+        self.client = getattr(runtime, "client", None)
         self.model = runtime.model
         self.supports_native_tools = runtime.supports_native_tools
         self.max_waiters = max(1, max_waiters)

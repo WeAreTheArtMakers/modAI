@@ -69,18 +69,34 @@ class VerificationPhase:
             except Exception as exc:
                 report.checks.append(CheckResult('text_contrast', 'FAIL', [f'Contrast evidence unavailable: {exc}']))
                 report.verdict = 'FAIL'
-        if report.verdict == 'PASS' and self.visual_review_enabled and 'landing-page-design' in self.active_skills:
-            if self._visual_attempts < 2 and (self._visual_attempts == 0 or self._visual_result.get('verdict') != 'UNAVAILABLE'):
-                from modai.quality.visual import review
-                self.events.emit('visual_review_started', attempt=self._visual_attempts + 1)
-                self._visual_result, response = review(self.runtime, self.workspace, self.task)
-                self._visual_attempts += 1
-                if response:
-                    self._model_calls += 1
-                    self._record_usage(response)
-                self.events.emit('visual_review_finished', **self._visual_result)
         visual_check = next((check for check in report.checks if check.name == 'visual_design'), None)
-        if visual_check is not None:
+        rendered = any(c.name == 'browser_quality' and c.verdict == 'PASS' for c in report.checks)
+        if report.verdict == 'PASS' and self.visual_review_enabled and rendered:
+            from modai.quality.visual import review, screenshot_digest
+            if visual_check is None:
+                from modai.quality.project import CheckResult
+                visual_check = CheckResult("visual_design", "UNAVAILABLE")
+                report.checks.append(visual_check)
+            digest = screenshot_digest(self.workspace)
+            if not digest:
+                self._visual_result = {"verdict": "UNAVAILABLE", "reason": "Screenshots unavailable"}
+                self._visual_digest = None
+            elif digest != getattr(self, "_visual_digest", None):
+                self._visual_digest = digest
+                if self._visual_attempts < 2:
+                    self.events.emit('visual_review_started', attempt=self._visual_attempts + 1)
+                    self._visual_result, response = review(self.runtime, self.workspace, self.task)
+                    self._visual_attempts += 1
+                    if response:
+                        self._model_calls += 1
+                        self._record_usage(response)
+                    self.events.emit('visual_review_finished', **self._visual_result)
+                elif self._visual_result.get("verdict") != "FAIL":
+                    self._visual_result = {"verdict": "UNAVAILABLE", "reason": "Visual review limit reached"}
+                else:
+                    self._visual_result = {"verdict": "FAIL", "blocking_changes": [
+                        "Visual review failed twice. Current screenshots require a new review."]}
+        if visual_check is not None and report.verdict == "PASS":
             if self._visual_result.get('verdict') == 'FAIL':
                 visual_check.verdict = 'FAIL'
                 visual_check.errors = ([str(x) for x in self._visual_result.get('blocking_changes', [])]
@@ -257,7 +273,7 @@ class VerificationPhase:
         }
 
         for check in report.checks:
-            if check.verdict == "PASS":
+            if check.verdict != "FAIL":
                 continue
 
             failure: dict[str, Any] = {"validator": check.name, "errors": []}

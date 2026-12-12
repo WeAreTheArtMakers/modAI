@@ -93,11 +93,40 @@ Başarı için oturum tamamlanmalı, proje testleri ve bağımsız kontroller ge
 
 Terminalde yolu gösterilen `summary.json` her model için başarı sayısını, toplam denemeyi ve başarılı denemelerin medyan süresini, ilk dosya değişikliğine kadar geçen süreyi ve yerel token kullanımını içerir. Modelleri seçerken önce kaç denemenin geçtiğine bak. Tek başarılı koşudan genel bir hız sıralaması çıkarmak için yeterli veri elde edilmez.
 
-### Geliştirme önerileri
+## Yerel ajan orkestrasyonu
 
-| Öneri | Nasıl değerlendirilecek? |
-| --- | --- |
-| Başarısız testten sonra onarım turuna yalnızca ilgili dosya ve hata çıktısını taşımak | Aynı hata kümesinde onarım başarısı, tur sayısı ve token tüketimi karşılaştırılır. |
+Proje klasöründe `modai` yazıp **Model ve parametreler** menüsünü aç. Otomatik seçimi, yedek kodlayıcıyı ve bağımsız incelemeyi ayrı ayrı açabilirsin. **Seçili modeli varsayılan yap** bu tercihleri de yerel config.json dosyasına kaydeder. Önce tek modelle başlamak için aşağıdaki komutu kullan.
+
+```bash
+modai --model lmstudio:google/gemma-4-e2b --no-internet --allow-write "Hatalı toplam hesabını düzelt ve test et"
+modai --remember "Fiyatlar kuruş cinsinden tam sayı tutulur."
+modai --memory
+modai --auto-model --no-internet --allow-write "pricing.py içindeki hesap hatasını düzelt"
+modai --performance
+```
+
+### Kodlayıcı ve inceleme modeli
+
+`--auto-model` görev metninden geriye uyumluluk, çok dosyalı değişiklik veya hata onarımı türünü tahmin eder. Yerel katalogdaki modelleri o türe ait son ölçüm grubunda başarı oranı, deneme sayısı ve medyan süre sırasıyla karşılaştırır. Uygun başarılı ölçüm yoksa seçili modeli korur. Elle verilen `--model` önceliklidir. Ölçümler donanım veya yükleme ayarları değişince eskir. Karşılaştırmayı aynı koşullarda tekrarla.
+
+Otomatik seçimde ikinci başarılı model varsa yedek olur. Elle de yedek belirleyebilirsin. Tekrarlanan boş veya hatalı araç yanıtları, geçici bağlantı denemelerinin tükenmesi ya da başarısız onarım sınırı sonrasında en fazla bir kez aynı oturumdan devam edilir. Dosyalar, izinler ve toplam token sayısı korunur. Duraklatma veya proje komutu izninin eksikliği model değişimini tetiklemez. `modai --inspect-run RUN_ID` çıktısındaki `model_plan` alanında seçim ve geçiş nedeni görünür.
+
+```bash
+# MODEL_B ve MODEL_C yerine --list-models çıktısındaki farklı kimlikleri yaz.
+modai --model lmstudio:google/gemma-4-e2b --fallback-model lmstudio:MODEL_B \
+  --review-model lmstudio:MODEL_C --no-internet --allow-write --trust-project-commands \
+  "Hesap hatasını düzelt, mevcut API'yi koru ve test et"
+```
+
+Yazma izni verilen görevlerde `--review-model` orkestrayı etkinleştirir. İnceleme için kodlayıcılardan farklı bir model kimliği gerekir. İnceleyici yalnızca değişen dosyalardan sınırlı alıntılar ve doğrulama özeti alır. Araç kullanamaz. Engelleyici bulgu varsa kodlayıcıya bir onarım hakkı verilir ve inceleme tekrarlanır. Proje testlerini orkestrada çalıştırmak için yalnızca güvendiğin projelerde `--trust-project-commands` kullan. Modeller sırayla çağrılır. Sunucu birden fazla modeli bellekte tutabilir. 16 GB makinelerde LM Studio yükleme ve boşaltma ayarlarını kontrol et.
+
+### Bağlam, kalite ve performans
+
+- **Proje belleği** klasörün tam yoluna göre ayrılır. `/remember` ile eklenen son 20 karar yerel `~/.modai/projects/` dizininde tutulur. Yeni görevlerde en yeni beş karar, ana dizinler, bağımlılık adları ve son üç doğrulanmış değişikliğin dosya adları sınırlı uzunlukta kullanılır. `/memory` bu bağlamı gösterir. Kararlara gizli bilgi yazma.
+- **Bağlam yönetimi** dosya listesinde görevde geçen yolları öne alır. Uzun oturumlar sıkıştırılırken asıl görev, kabul ölçütleri, son yönlendirme ve son hata korunur.
+- **Python denetimi** değişen ve en fazla 512.000 bayt olan Python dosyalarında sözdizimini ve aynı kapsamda yinelenen dekoratörsüz fonksiyonları denetler. Bunlar testler geçse bile onarım gerektirir. Olası kullanılmayan importlar, ulaşılamayan satırlar ve dosya kapsamı uyarıları tek başına teslimi engellemez.
+- **Görsel denetim** statik site kontrolleri geçtikten sonra mobil ve masaüstü ekran görüntülerini görsel destekli yerel modele gönderir. Aynı görüntü için sonuç tekrar kullanılır. Değişen görüntüler en fazla iki kez incelenir. Somut kusurlar onarıma döner. Görsel model veya geçerli yanıt yoksa sonuç `UNAVAILABLE` olur. Bu durumda tarayıcı testleri kendi sonuçlarını korur.
+- **Performans** menüden veya `/performance` ile açılır. En yeni 250 oturum dizininde bu projeye ait tamamlanan ve dikkat gerektiren görevler taranır. Başarı için hem tamamlanma hem doğrulama gerekir. Süre görev medyanı, token sayısı yerel toplamdır. RAM bilgisi sistemin o anki ölçümüdür. Yedek ve inceleme modelleri ayrı kombinasyonlar olarak gösterilir.
 
 ## The default working loop
 
@@ -121,7 +150,7 @@ modai --full-orchestra "task"  # legacy 4.x planner/persona engine
 
 `orchestra` runs **Research → Code → Verify → Review → one optional repair → Final Verify**. Research has bounded read-only project/public-source tools; Code Virtuoso is the sole workspace writer in its existing persistent session. Verification uses current deterministic tests and browser gates without an extra model call. The independent local reviewer gets bounded excerpts of changed files and actual check results, with no tools. An invalid reviewer response gets at most one local retry; two invalid responses yield `needs_attention`, never an invented PASS. A blocking finding returns to the same coder for at most one review-driven repair cycle. `--full-orchestra` preserves the older 4.x planner/persona workflow.
 
-All MODAI-owned local generation in this staged path passes through one FIFO scheduler (concurrency **1**). This does not control other Ollama clients or guarantee that a model fits in memory. Research and review may make separate calls to the same selected model; no extra model is loaded or downloaded. The local reviewer requests non-streaming JSON Schema output when Ollama supports it, then validates file references and findings; unsupported formatting gets only one bounded plain-JSON fallback. `auto` still prefers `solo` for simple work.
+The staged pipeline schedules local generations sequentially (concurrency **1**). This does not control other Ollama clients or guarantee that a model fits in memory. Research and review use the selected model by default. An explicit reviewer or fallback can trigger server-side loading of another installed model. The local reviewer requests non-streaming JSON Schema output when Ollama supports it, then validates file references and findings; unsupported formatting gets only one bounded plain-JSON fallback. `auto` still prefers `solo` for simple work.
 
 ## Coding tools
 

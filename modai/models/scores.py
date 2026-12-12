@@ -1,6 +1,8 @@
 """Local, per-model summaries of the last benchmark batch for each task."""
 import hashlib
 import json
+import math
+import re
 from pathlib import Path
 
 from modai.security import secure_atomic_text
@@ -41,3 +43,33 @@ def score_lines(model: str, language: str) -> list[str]:
         except (OSError, ValueError, KeyError, TypeError, OverflowError):
             continue
     return lines
+
+
+def task_category(task: str) -> str:
+    text = task.casefold()
+    if any(term in text for term in ("compatib", "geriye uyum", "eski api", "backward", "legacy api")):
+        return "compat"
+    files = set(re.findall(r"[\w/-]+\.(?:py|js|ts|tsx|jsx|go|rs|html|css|java)\b", text))
+    if len(files) > 1 or any(term in text for term in (
+            "multi-file", "multiple files", "across files", "çok dosya", "birden fazla dosya", "iki dosya")):
+        return "multi"
+    if any(term in text for term in ("bug", "fix", "repair", "fail", "hata", "düzelt", "onar")):
+        return "repair"
+    return "other"
+
+
+def ranked_models(models: list[str], category: str) -> list[str]:
+    """Only compare successful batches from the requested scenario."""
+    if category not in TASKS:
+        return []
+    ranked = []
+    for model in set(models):
+        try:
+            data = json.loads(score_path(model, category).read_text(encoding="utf-8"))
+            passed, attempts = int(data["passed"]), int(data["attempts"])
+            seconds = float(data["median_wall_seconds"])
+            if 0 < passed <= attempts and math.isfinite(seconds) and seconds >= 0:
+                ranked.append((-passed / attempts, -attempts, seconds, model))
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            continue
+    return [item[-1] for item in sorted(ranked)]
