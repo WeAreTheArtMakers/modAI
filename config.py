@@ -64,6 +64,8 @@ class Settings:
     orchestra_resource_profile: str = "balanced"
     trust_project_commands: bool = False
 
+    lmstudio_host: str = "http://127.0.0.1:1234"
+
     def validate(self) -> None:
         if self.privacy_profile not in PRIVACY_PROFILES:
             raise ValueError('privacy_profile must be guarded, strict or legacy')
@@ -87,6 +89,11 @@ class Settings:
             raise ValueError("host http:// veya https:// ile başlamalı")
         if (urlparse(self.host).hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("Gizlilik için Ollama host yalnızca localhost olabilir")
+        lm_url = urlparse(self.lmstudio_host)
+        if (lm_url.scheme not in {"http", "https"} or lm_url.hostname not in {"127.0.0.1", "localhost", "::1"}
+                or lm_url.username is not None or lm_url.password is not None
+                or lm_url.path.strip("/") or lm_url.query or lm_url.fragment):
+            raise ValueError("lmstudio_host yerel sunucunun kök HTTP adresi olmalı")
         if not 2048 <= self.context_size <= 131072:
             raise ValueError("context_size 2048 ile 131072 arasında olmalı")
         if not 0 <= self.temperature <= 2:
@@ -179,6 +186,7 @@ def load_settings(path: Path = DEFAULT_CONFIG) -> Settings:
         raise ValueError(f"Geçersiz boolean değer: {value}")
 
     env_map: dict[str, tuple[str, Any]] = {
+        "MODAI_LMSTUDIO_HOST": ("lmstudio_host", str),
         "MOD_AGENT_MODEL": ("model", str),
         "MOD_AGENT_HOST": ("host", str),
         "MOD_AGENT_CONTEXT_SIZE": ("context_size", int),

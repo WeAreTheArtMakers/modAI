@@ -24,7 +24,7 @@ from typing import Any, Callable
 from config import DEFAULT_CONFIG, ROOT, Settings, load_settings
 from contracts import artifact_fingerprints, evaluate_artifact_contract, infer_artifact_contract
 from evidence_cache import EvidenceCache
-from model_advisor import recommendation as model_recommendation
+from model_advisor import detect_hardware, recommend_model, recommendation as model_recommendation
 from providers import CloudClient, contains_obvious_secret, save_api_key
 from roles import ENGLISH_TITLES, PLANNABLE_ROLES, RESERVED_ORCHESTRATION_ROLES, ROLES, role_prompt
 from runtime_context import get_workspace, set_internet_enabled, set_privacy_profile, set_workspace
@@ -39,17 +39,14 @@ from modai import __version__ as HARNESS_VERSION
 from modai.core.harness import CodingHarness
 from modai.core.context import ContextManager
 from modai.core.session import SessionStore
+from modai.models.lmstudio import LMStudioClient, PREFIX as LM_PREFIX
+from modai.models.local import local_client, local_http, ollama_client
 from modai.models.ollama import OllamaRuntime
 from modai.security import redact, secure_atomic_text
 from modai.orchestration.router import TaskRouter
 from modai.orchestration.coordinator import AdaptiveOrchestra
 from modai.orchestration.scheduler import (LocalInferenceScheduler, ResourceSnapshot,
                                            effective_context, mac_resource_snapshot)
-
-try:
-    from ollama import Client
-except ImportError:
-    Client = None  # type: ignore[assignment,misc]
 
 
 PROMPTS = ROOT / "prompts"
@@ -370,16 +367,9 @@ class Orchestrator:
         set_workspace(workspace, create=True)
         set_internet_enabled(settings.internet_enabled)
         set_privacy_profile(settings.privacy_profile)
-        if client is None:
-            if Client is None:
-                raise RuntimeError("Ollama Python paketi yok. Önce ./setup.sh çalıştırın.")
-            client = Client(host=settings.host, trust_env=False,
-                            timeout=settings.model_timeout_seconds)
-            self._owns_client = True
-        else:
-            self._owns_client = False
+        self._owns_client = client is None
         self.settings = settings
-        self.client = client
+        self.client = local_client(settings, settings.model) if client is None else client
         self.cloud_client = (
             CloudClient(settings.cloud_provider, settings.cloud_model)
             if settings.cloud_enabled else None
@@ -487,7 +477,10 @@ class Orchestrator:
             f"{active_title} is working · {provider}",
         ))
         try:
-            response = self._local_stream(client, kwargs) if self.settings.stream_output and not use_cloud and isinstance(client, Client) else client.chat(**kwargs)
+            if self.settings.stream_output and not use_cloud and self._owns_client:
+                response = self._local_stream(client, kwargs)
+            else:
+                response = client.chat(**kwargs)
             input_tokens = int(_get(response, "prompt_eval_count", 0) or 0)
             output_tokens = int(_get(response, "eval_count", 0) or 0)
             with self._usage_lock:
@@ -617,6 +610,10 @@ class Orchestrator:
     def _friendly_error(self, exc: Exception) -> str:
         message = str(exc)
         lowered = message.lower()
+        if self.settings.model.startswith(LM_PREFIX):
+            if "connection" in lowered or "refused" in lowered:
+                return f"LM Studio sunucusuna bağlanılamadı ({self.settings.lmstudio_host})."
+            return redact(message)
         if "connection" in lowered or "refused" in lowered or "failed to connect" in lowered:
             return f"Ollama'ya bağlanılamadı ({self.settings.host}). `ollama serve` çalıştırın."
         if "not found" in lowered and "model" in lowered:
@@ -713,17 +710,22 @@ class Orchestrator:
                 calls = extract_tool_requests(content)
                 fallback_protocol = bool(calls)
             calls = calls[:calls_per_round]
+            if schemas and _get(response, 'done_reason', None) in {'length', 'max_tokens'}:
+                truncated_responses += 1
+                self.event('warn', self.t('Yanıt kesildi; daha küçük dosya yazma adımlarına bölünüyor', 'Response truncated; splitting into smaller file writes'))
+                if truncated_responses >= 2:
+                    raise RuntimeError('Repeated truncated tool response. Retry with a smaller change.')
+                retry_prompt = "Retry with one smaller, complete tool call for the current task."
+                if (role == "coder" and self._direct_task
+                        and "validate_static_site" in infer_artifact_contract(user_prompt, {})["checks"]):
+                    retry_prompt = ("Write a small complete index.html scaffold now (under 1000 tokens), "
+                                    "then styles.css and app.js in separate small calls if needed.")
+                messages.extend([
+                    {'role': 'assistant', 'content': 'Previous response was truncated. No complete tool call was applied.'},
+                    {'role': 'user', 'content': retry_prompt},
+                ])
+                continue
             if not calls:
-                if schemas and _get(response, 'done_reason', None) == 'length':
-                    truncated_responses += 1
-                    self.event('warn', self.t('Yanıt kesildi; daha küçük dosya yazma adımlarına bölünüyor', 'Response truncated; splitting into smaller file writes'))
-                    if truncated_responses >= 2:
-                        raise RuntimeError('Repeated truncated tool response. Split HTML/CSS/JS into smaller files; no incomplete write was applied.')
-                    messages.extend([
-                        {'role': 'assistant', 'content': 'Previous response was truncated. No complete tool call was applied.'},
-                        {'role': 'user', 'content': 'Write a small complete index.html scaffold now (under 1000 tokens), then styles.css and app.js in separate small calls if needed. Never repeat the oversized response.'},
-                    ])
-                    continue
                 if schemas and '"tool"' in content and round_index < tool_round_limit:
                     messages.extend([
                         {"role": "assistant", "content": content},
@@ -1169,14 +1171,11 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
         return self._continue(run_dir, state)
 
     def _harness_runtime(self, context_size: int | None = None) -> OllamaRuntime:
-        # Pass model_timeout_seconds to the underlying Ollama client so that
-        # the harness timeout aligns with the configured value instead of
-        # relying on the global Client timeout set at construction time.
-        timed_client = self.client
+        # Apply timeout edits made in the model settings menu.
         if self._owns_client:
-            self.client._client.timeout = self.settings.model_timeout_seconds
+            local_http(self.client).timeout = self.settings.model_timeout_seconds
         return OllamaRuntime(
-            timed_client, self.settings.model,
+            self.client, self.settings.model,
             options={
                 "num_ctx": context_size or self.settings.context_size,
                 "temperature": self.settings.temperature,
@@ -1359,6 +1358,16 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
         orchestra = state.get("mode") == "orchestra"
         snapshot = self.resource_probe() if orchestra else None
         context_size = self.settings.context_size
+        if isinstance(self.client, LMStudioClient):
+            try:
+                loaded_context = self.client.show(self.settings.model).get("context")
+            except RuntimeError as exc:
+                state.update(status="needs_attention", final=str(exc))
+                self._last_harness_status = "needs_attention"
+                self._save_state(run_dir, state)
+                return str(exc)
+            if loaded_context:
+                context_size = min(context_size, loaded_context)
         if orchestra and snapshot is not None:
             context_size, warning = effective_context(
                 context_size, self.settings.orchestra_resource_profile, snapshot)
@@ -2573,16 +2582,55 @@ varsa söylenebilir. Salt-okunur görevde değişiklik önerisini tamamlanmayan 
         store.append({"type": "compaction", "messages": after, "original_count": len(before)})
         return {"before": len(before), "after": len(after)}
 
+    def select_model(self, name: str) -> None:
+        name = name.strip()
+        if not name:
+            raise ValueError("Model kimliği boş olamaz.")
+        if self._owns_client:
+            candidate = local_client(self.settings, name)
+            local_http(self.client).close()
+            self.client = candidate
+        self.settings.model = name
+        self.native_tools = True
+
     def model_names(self) -> list[str]:
-        try:
-            response = self.client.list()
-        except Exception as exc:
-            raise RuntimeError(self._friendly_error(exc)) from exc
-        return [
-            str(_get(model, "model", None) or _get(model, "name", ""))
-            for model in (_get(response, "models", []) or [])
-            if _get(model, "model", None) or _get(model, "name", None)
-        ]
+        return [name for name, _ in self.model_choices()]
+
+    def model_choices(self) -> list[tuple[str, str]]:
+        rows = []
+        errors = []
+        for backend in ("LM Studio", "Ollama"):
+            borrowed = not self._owns_client and (
+                self.settings.model.startswith(LM_PREFIX) == (backend == "LM Studio"))
+            client = None
+            try:
+                if borrowed:
+                    client = self.client
+                elif backend == "LM Studio":
+                    client = LMStudioClient(self.settings.lmstudio_host, timeout=3)
+                else:
+                    client = ollama_client(self.settings, timeout=3)
+                for model in _get(client.list(), "models", []):
+                    name = _get(model, "model") or _get(model, "name")
+                    if not name:
+                        continue
+                    detail = backend
+                    if backend == "LM Studio":
+                        detail += " · " + (self.t("bellekte", "loaded") if model["loaded"]
+                                            else self.t("diskte", "downloaded"))
+                        if model.get("context"):
+                            detail += f" · ctx {model['context']}"
+                    rows.append((name, detail))
+            except Exception as exc:
+                errors.append(f"{backend}: {redact(str(exc))}")
+            finally:
+                if client is not None and not borrowed:
+                    local_http(client).close()
+        if not rows and errors:
+            raise RuntimeError("\n".join(errors))
+        for error in errors:
+            self.event("warn", error)
+        return rows
 
 
 HELP_TR = """Komutlar:
@@ -2690,6 +2738,12 @@ def set_orchestration_value(orchestrator: Orchestrator, name: str, raw_value: st
     orchestrator.settings.validate()
 
 
+def save_model_settings(updates: dict[str, Any]) -> None:
+    data = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8")) if DEFAULT_CONFIG.exists() else {}
+    data.update(updates)
+    secure_atomic_text(DEFAULT_CONFIG, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
 def edit_model_parameters(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashboard) -> None:
     dashboard.clear()
     print(ui.style("\n" + ui.t("MODEL PARAMETRELERİ", "MODEL PARAMETERS"), "bold", "cyan"))
@@ -2722,32 +2776,24 @@ def edit_model_parameters(orchestrator: Orchestrator, ui: TerminalUI, dashboard:
         raw = input(f"model_max_output [{orchestrator.settings.model_max_output_tokens}] (256–8192) › ").strip()
         if raw:
             set_orchestration_value(orchestrator, "model_max_output", raw)
-        raw = input(f"keep_alive [{orchestrator.settings.keep_alive}] (e.g. 5m, 30m, -1) › ").strip()
-        if raw:
-            if not re.fullmatch(r"-1|0|\d+(?:\.\d+)?(?:ms|s|m|h)", raw):
-                raise ValueError("keep_alive example: 5m, 30m, 1h or -1")
-            orchestrator.settings.keep_alive = raw
-        raw = input(f"think [{'on' if orchestrator.settings.think else 'off'}] (on/off) › ").strip().lower()
-        if raw:
-            if raw not in {"on", "off", "true", "false", "1", "0"}:
-                raise ValueError("think: on or off")
-            orchestrator.settings.think = raw in {"on", "true", "1"}
+        if orchestrator.settings.model.startswith(LM_PREFIX):
+            print(ui.t("Bellekte tutma süresi ve düşünme modu LM Studio üzerinden yönetilir.",
+                       "Set idle TTL and reasoning mode in LM Studio."))
+        else:
+            raw = input(f"keep_alive [{orchestrator.settings.keep_alive}] (e.g. 5m, 30m, -1) › ").strip()
+            if raw:
+                if not re.fullmatch(r"-1|0|\d+(?:\.\d+)?(?:ms|s|m|h)", raw):
+                    raise ValueError("keep_alive example: 5m, 30m, 1h or -1")
+                orchestrator.settings.keep_alive = raw
+            raw = input(f"think [{'on' if orchestrator.settings.think else 'off'}] (on/off) › ").strip().lower()
+            if raw:
+                if raw not in {"on", "off", "true", "false", "1", "0"}:
+                    raise ValueError("think: on or off")
+                orchestrator.settings.think = raw in {"on", "true", "1"}
         orchestrator.settings.validate()
-        save = input(ui.t("Model parametrelerini config.json içine kaydet? [e/H] › ", "Save model parameters to config.json? [y/N] › ")).strip().lower()
+        save = input(ui.t("Model seçimini ve parametrelerini config.json içine kaydet? [e/H] › ", "Save the selected model and parameters to config.json? [y/N] › ")).strip().lower()
         if save in {"e", "evet", "y", "yes"}:
-            data = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8")) if DEFAULT_CONFIG.exists() else {}
-            data.update({
-                "context_size": orchestrator.settings.context_size,
-                "temperature": orchestrator.settings.temperature,
-                "keep_alive": orchestrator.settings.keep_alive,
-                "think": orchestrator.settings.think,
-                "model_timeout_seconds": orchestrator.settings.model_timeout_seconds,
-                "model_retries": orchestrator.settings.model_retries,
-                "model_max_output_tokens": orchestrator.settings.model_max_output_tokens,
-            })
-            temporary = DEFAULT_CONFIG.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            temporary.replace(DEFAULT_CONFIG)
+            save_model_settings({name: getattr(orchestrator.settings, name) for name in ("model", *original)})
         ui.event("ok", ui.t("Model parametreleri uygulandı", "Model parameters applied"))
     except (ValueError, KeyboardInterrupt) as exc:
         for name, value in original.items():
@@ -2903,12 +2949,19 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
         elif command == "/agents":
             print("\n".join(f"{name:22} {orchestrator.role_title(name)}" for name in ROLES))
         elif command == "/models":
-            _print_models(orchestrator)
+            try:
+                _print_models(orchestrator)
+            except RuntimeError as exc:
+                ui.event("warn", str(exc))
         elif command == "/recommend-model":
             print(json.dumps(model_recommendation(), ensure_ascii=False, indent=2))
         elif command == "/model":
             if value.strip():
-                orchestrator.settings.model = value.strip()
+                try:
+                    orchestrator.select_model(value)
+                except ValueError as exc:
+                    ui.event("error", str(exc))
+                    continue
                 ui.event("ok", ui.t(f"Aktif model: {value.strip()}", f"Active model: {value.strip()}"))
             else:
                 ui.event("warn", ui.t("Kullanım: /model MODEL", "Usage: /model MODEL"))
@@ -3019,8 +3072,8 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
 
 
 def _print_models(orchestrator: Orchestrator) -> None:
-    for name in orchestrator.model_names():
-        print(("* " if name == orchestrator.settings.model else "  ") + name)
+    for name, detail in orchestrator.model_choices():
+        print(("* " if name == orchestrator.settings.model else "  ") + name + "  · " + detail)
 
 
 def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashboard) -> None:
@@ -3030,7 +3083,7 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
             (tx("Yeni görev başlat", "Start a new task"), tx("Tek prompt · kalıcı kod oturumu · üret, test et, düzelt", "One prompt · persistent coding session · build, test, repair")),
             (tx("Çalışma klasörü seç", "Select working directory"), tx("Ajanların okuyup yazacağı proje klasörü", "Project directory agents can read and write")),
             (tx("Göreve devam et", "Resume a task"), tx("Checkpoint'ten uzun bir çalışmayı sürdür", "Continue a long-running task from its checkpoint")),
-            (tx("Model ve parametreler", "Model and parameters"), tx("Aktif Ollama modeli, num_ctx, sıcaklık ve düşünme modu", "Active Ollama model, num_ctx, temperature, and thinking mode")),
+            (tx("Model ve parametreler", "Model and parameters"), tx("Ollama ve LM Studio modelleri, bağlam ve üretim ayarları", "Ollama and LM Studio models, context and generation settings")),
             (tx("Çalışma modu ve profil", "Execution mode and profile"), tx("Auto, solo veya isteğe bağlı orkestra; eski profil ayarları", "Auto, solo, or optional orchestra; legacy profile settings")),
             (tx("Komut ekranı", "Command screen"), tx("Metin komutları ve hızlı görev girişi", "Text commands and quick task entry")),
             (tx("Sistem durumu", "System status"), tx("Model, oturum, internet ve güvenlik ayarları", "Model, session, network, and safety settings")),
@@ -3100,18 +3153,22 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
                 )
         elif choice == 3:
             try:
-                models = orchestrator.model_names()
-                recommended = str(model_recommendation()["recommended"]["name"])
-                model_options = [(
-                    name,
-                    " · ".join(filter(None, [
-                        tx("aktif", "active") if name == orchestrator.settings.model else "",
-                        tx("donanım için önerilen", "recommended for this hardware") if name == recommended else "",
-                    ])),
-                ) for name in models]
+                models = orchestrator.model_choices()
+                recommended = recommend_model(detect_hardware()).name
+                model_options = []
+                for name, detail in models:
+                    if name == orchestrator.settings.model:
+                        detail += " · " + tx("aktif", "active")
+                    if name == recommended:
+                        detail += " · " + tx("donanım için önerilen", "recommended for this hardware")
+                    model_options.append((name, detail))
                 model_options.append((
                     tx("Model parametrelerini düzenle", "Edit model parameters"),
-                    f"num_ctx {orchestrator.settings.context_size} · temperature {orchestrator.settings.temperature:g} · think {'on' if orchestrator.settings.think else 'off'}",
+                    f"num_ctx {orchestrator.settings.context_size} · temperature {orchestrator.settings.temperature:g}",
+                ))
+                model_options.append((
+                    tx("Seçili modeli varsayılan yap", "Save selected model as default"),
+                    orchestrator.settings.model,
                 ))
                 model_choice = dashboard.choose(
                     tx("YEREL MODEL", "LOCAL MODEL"),
@@ -3121,9 +3178,11 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
                 if model_choice is not None:
                     if model_choice == len(models):
                         edit_model_parameters(orchestrator, ui, dashboard)
+                    elif model_choice == len(models) + 1:
+                        save_model_settings({"model": orchestrator.settings.model})
                     else:
-                        orchestrator.settings.model = models[model_choice]
-            except RuntimeError as exc:
+                        orchestrator.select_model(models[model_choice][0])
+            except (OSError, RuntimeError, ValueError) as exc:
                 dashboard.message(tx("MODEL HATASI", "MODEL ERROR"), [str(exc)])
         elif choice == 4:
             profile_names = list(PROFILES)
@@ -3194,7 +3253,7 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="MODAI persistent local coding and agent harness")
     parser.add_argument("task", nargs="*", help="Görev; verilmezse ok tuşlu ana sayfa açılır")
-    parser.add_argument("--model", help="Bu çalıştırmada kullanılacak yerel Ollama modeli")
+    parser.add_argument("--model", help="Ollama modeli veya lmstudio:MODEL_KİMLİĞİ")
     parser.add_argument('--doctor', action='store_true', help='Real local model and environment diagnostics')
     parser.add_argument('--skills', action='store_true', help='List available domain skills and diagnostics')
     parser.add_argument('--skill', action='append', default=[], help='Force a domain skill (repeatable, maximum 3)')

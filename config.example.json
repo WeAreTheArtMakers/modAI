@@ -1,6 +1,7 @@
 {
   "model": "mod-agent:latest",
   "host": "http://127.0.0.1:11434",
+  "lmstudio_host": "http://127.0.0.1:1234",
   "workspace": ".",
   "context_size": 8192,
   "temperature": 0.25,

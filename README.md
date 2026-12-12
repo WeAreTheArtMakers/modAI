@@ -12,7 +12,7 @@
 
 **One prompt. One persistent coder. An orchestra only when the work earns it.**
 
-MODAI turns a local Ollama model into a practical coding harness that inspects the real project, edits files atomically, runs deterministic quality gates, repairs current failures in the same session, and resumes from an append-only transcript. It is designed for Apple Silicon laptops, stays local by default, and keeps the older multi-agent orchestra behind an explicit compatibility mode.
+MODAI turns a local Ollama or LM Studio model into a practical coding harness that inspects the real project, edits files atomically, runs deterministic quality gates, repairs current failures in the same session, and resumes from an append-only transcript. It is designed for Apple Silicon laptops, stays local by default, and keeps the older multi-agent orchestra behind an explicit compatibility mode.
 
 Version 5.3 keeps ordinary software tasks on the persistent **Code Virtuoso** path. Explicit Adaptive Orchestra adds useful read-only research and review around that same writer. Progress is measured by artifacts, passing gates, and verified fixes—not by how many agents spoke.
 
@@ -31,7 +31,7 @@ Version 5.3 keeps ordinary software tasks on the persistent **Code Virtuoso** pa
 
 ## Quick start on macOS
 
-Requirements: macOS on Apple Silicon or Intel, Python 3.11+, [Ollama](https://ollama.com), and about 8 GB of free disk for the recommended M1 Pro model.
+The default installer uses macOS, Python 3.10+, Ollama, and about 8 GB of free disk for the recommended M1 Pro model. For an LM Studio installation, use `./setup.sh --lmstudio` to skip Ollama setup and model downloads.
 
 ```bash
 git clone https://github.com/WeAreTheArtMakers/modAI.git
@@ -53,6 +53,20 @@ modai "Fix the failing tests, implement the smallest correct change, and verify 
 ```
 
 The current directory is the workspace unless `--workspace` is supplied. MODAI never needs to copy the project into its own repository.
+
+## Use an LM Studio model
+
+Start the local server in LM Studio and load your coding model. In any project directory, open `modai` and choose **Model ve parametreler** (Model and parameters). The picker shows the provider, whether an LM Studio model is loaded or downloaded, and the context length of each loaded instance. Use **Seçili modeli varsayılan yap** (Save selected model as default) to reuse the selection next time.
+
+```bash
+modai --list-models
+modai --model 'lmstudio:YOUR_INSTANCE_ID' doctor
+modai --model 'lmstudio:YOUR_INSTANCE_ID' --mode solo "Fix the failing test and verify the change"
+```
+
+Copy the full `lmstudio:…` identifier from the list. An instance can have a custom identifier. In the command screen, `/models` lists the same choices and `/model lmstudio:YOUR_INSTANCE_ID` switches the session. A downloaded model needs loading in LM Studio or just-in-time loading enabled on its server. Embedding models are excluded from the picker.
+
+MODAI uses the local model catalog at `/api/v1/models` and chat at `/v1/chat/completions`. The default server is `http://127.0.0.1:1234`. To use a different loopback port, set `MODAI_LMSTUDIO_HOST` or `lmstudio_host` in config.json. For authenticated servers, set `LM_API_TOKEN` in the environment. Reasoning mode, load context and idle unloading are controlled by LM Studio. The coding harness caps its configured context at the reported size of a loaded instance. [LM Studio model catalog](https://lmstudio.ai/docs/developer/rest/list) · [Chat completions](https://lmstudio.ai/docs/developer/openai-compat/chat-completions)
 
 ## The default working loop
 
