@@ -22,7 +22,7 @@ class ContextManager:
                   and not str(item.get('content', '')).startswith('Earlier transcript was compacted.')]
         users = [m for m in messages if m.get("role") == "user"]
         original_objective = users[:1]
-        for marker in ("OBJECTIVE\n", "FOLLOW-UP\n", "STEERING"):
+        for marker in ("OBJECTIVE\n", "FOLLOW-UP\n", "STEERING", "ROLLBACK after failed validation"):
             item = next((m for m in reversed(users) if str(m.get("content", "")).startswith(marker)), None)
             if item and item not in original_objective:
                 original_objective.append(item)
@@ -74,4 +74,16 @@ class ContextManager:
                 break
             groups.pop(0)
         compacted = fixed + [m for g in groups for m in g]
+        # Never shorten the user objective or harness policy. First shed derived evidence.
+        budget = self.max_tokens - self.reserve_tokens - tool_tokens
+        for prefix in ("Task reference material", "Project history"):
+            excess = estimated_tokens(compacted) - budget
+            if excess <= 0:
+                break
+            for i, item in enumerate(compacted):
+                text = str(item.get("content", ""))
+                if item.get("role") == "system" and text.startswith(prefix):
+                    keep = max(180, len(text) - excess * 4 - 100)
+                    if keep < len(text):
+                        compacted[i] = {**item, "content": text[:keep] + "\n[Excerpt truncated. Check the original.]"}
         return compacted

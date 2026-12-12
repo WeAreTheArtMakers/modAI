@@ -6,11 +6,11 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
 from .policy import ToolPolicy
+from modai.core.checkpoints import Checkpoints, replace_bytes
 from modai.security import redact, sensitive_path
 
 
@@ -37,6 +37,7 @@ class CodingTools:
         self.max_output_chars = max_output_chars
         self.privacy_profile = privacy_profile
         self.mutated_paths: set[str] = set()
+        self.checkpoints: Checkpoints | None = None
 
     def _path(self, value: str = ".", *, must_exist: bool = False) -> Path:
         candidate = (self.workspace / value).resolve()
@@ -128,17 +129,9 @@ class CodingTools:
                 "truncated": len(output) > self.max_output_chars}
 
     def _atomic_write(self, target: Path, data: bytes) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
-        try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp_name, target)
-        finally:
-            if os.path.exists(temp_name):
-                os.unlink(temp_name)
+        if self.checkpoints:
+            self.checkpoints.before_write(target, data)
+        replace_bytes(target, data, target.stat().st_mode if target.exists() else 0o600)
 
     def write(self, path: str, content: str) -> dict[str, Any]:
         if len(content.encode("utf-8")) > 2_000_000:

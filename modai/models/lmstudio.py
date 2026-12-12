@@ -81,6 +81,7 @@ def _messages(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 class LMStudioClient:
     def __init__(self, host: str, timeout: float, *, transport=None):
+        self.instance = None
         token = os.getenv("LM_API_TOKEN")
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         self.http = httpx.Client(base_url=host, timeout=timeout, trust_env=False,
@@ -114,12 +115,12 @@ class LMStudioClient:
 
     def show(self, model: str) -> dict:
         for row in self.list()["models"]:
-            if row["model"] == model:
+            if row["model"] == (self.instance or model):
                 return row
         raise LMStudioError(f"LM Studio model kimliği bulunamadı: {model}. Liste için modai --list-models.")
 
     def chat(self, *, model, messages, options, tools=None, stream=False, format=None, **kwargs):
-        payload = {"model": model.removeprefix(PREFIX), "messages": _messages(messages),
+        payload = {"model": (self.instance or model).removeprefix(PREFIX), "messages": _messages(messages),
                    "max_tokens": options.get("num_predict", 2048), "stream": stream}
         payload.update({k: options[k] for k in ("temperature", "top_k", "top_p") if k in options})
         if tools:

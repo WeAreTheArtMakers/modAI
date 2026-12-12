@@ -39,7 +39,7 @@ class AdaptiveOrchestra:
         self.progress = progress
         self.persist = persist
         self.index = RunIndex(run_dir, workspace)
-        self.index.recover(harness.session.records())
+        self.index.recover(harness.session.iter_records())
         self.acceptance = acceptance_contract(task, workspace)
         previous_source = state.get("acceptance_source_hash")
         self.source_changed = bool(previous_source and previous_source != self.acceptance.source_hash
@@ -72,11 +72,12 @@ class AdaptiveOrchestra:
         self.persist()
 
     def _artifact(self, stage: str) -> dict[str, Any]:
-        for record in reversed(self.harness.session.records()):
+        artifact = {}
+        for record in self.harness.session.iter_records():
             if record.get("type") == "orchestra_stage" and record.get("stage") == stage and record.get("state") == "completed":
                 value = record.get("artifact")
-                return value if isinstance(value, dict) else {}
-        return {}
+                artifact = value if isinstance(value, dict) else {}
+        return artifact
 
     def _account(self, usage: dict[str, Any] | None) -> None:
         if usage:
@@ -173,7 +174,7 @@ class AdaptiveOrchestra:
                 self.harness.reference_context = handoff
                 coder_started = any(record.get("type") == "message" and
                                     "persistent coding agent in MODAI" in str(record.get("message", {}).get("content", ""))
-                                    for record in self.harness.session.records())
+                                    for record in self.harness.session.iter_records())
                 if source_changed and coder_started:
                     self.harness.session.append_message({"role": "user", "content": (
                         "ACCEPTANCE SOURCE CHANGED. Recheck the current task/README checklist before claiming completion:\n"

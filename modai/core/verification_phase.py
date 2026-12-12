@@ -110,6 +110,11 @@ class VerificationPhase:
                 self._visual_result = {'verdict': 'UNAVAILABLE',
                     'reason': self._visual_result.get('reason', 'No capable independent vision review was run')}
                 visual_check.details = dict(self._visual_result)
+        if (self.coding_tools.checkpoints and report.verdict == "PASS"
+                and any(c.verdict == "PASS" and c.name in {"pytest", "go test", "cargo test", "browser_quality",
+                                                             "npm test", "pnpm test", "yarn test", "bun test"}
+                        for c in report.checks)):
+            self.coding_tools.checkpoints.verified(self.coding_tools.mutated_paths)
         self.session.append({"type": "verification", "report": report.as_dict()})
         self.events.emit("verification_finished", **report.as_dict())
         self._verification_cache = (key, time.monotonic(), report)

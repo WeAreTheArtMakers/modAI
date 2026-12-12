@@ -43,22 +43,23 @@ class SessionStore:
     def append_message(self, message: dict[str, Any]) -> None:
         self.append({"type": "message", "message": message})
 
+    def iter_records(self):
+        if self.path.exists():
+            with self.path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(item, dict):
+                        yield item
+
     def records(self) -> list[dict[str, Any]]:
-        if not self.path.exists():
-            return []
-        records: list[dict[str, Any]] = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(item, dict):
-                records.append(item)
-        return records
+        return list(self.iter_records())
 
     def messages(self) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
-        for item in self.records():
+        for item in self.iter_records():
             if item.get("type") == "compaction" and isinstance(item.get("messages"), list):
                 messages = [message for message in item["messages"] if isinstance(message, dict)]
             elif item.get("type") == "message" and isinstance(item.get("message"), dict):

@@ -18,6 +18,92 @@ Version 5.3 keeps ordinary software tasks on the persistent **Code Virtuoso** pa
 
 [Product site](https://wearetheartmakers.github.io/modAI/) · [We Are The Art Makers](https://wearetheartmakers.com) · [Architecture](docs/HARNESS_ARCHITECTURE.md) · [4.x migration](docs/MIGRATION_FROM_ORCHESTRATOR.md)
 
+## Uzun projeler için yerel kullanım kılavuzu
+
+Önce terminalde çalışacağın proje dizinine geç. Yeni bir görev için bir hata, beklenen davranış ve çalıştırılacak test belirt. Bir sonraki adıma geçmeden önce dosya farkını ve test sonucunu kontrol et.
+
+### Sistem sağlık kontrolü
+
+```bash
+modai --list-models
+modai doctor
+```
+
+İlk kurulumda LM Studio sunucusunu aç. Modeli **Model ve parametreler** menüsünden seç ve varsayılan olarak kaydet. Sağlık kontrolü gerçek bir yanıt ve araç çağrısı dener. Otomatik yükleme açıksa sunucu modeli belleğe alabilir. Bellek sınırında çalışan bir bilgisayarda aşağıdaki yönetilen denemeyi kullan.
+
+```bash
+modai --model lmstudio:google/gemma-4-e2b --low-memory --num-ctx 6144 doctor
+```
+
+### Akıllı model seçimi
+
+```bash
+modai --auto-model --allow-write "Projeyi incele ve hataları düzelt"
+```
+
+Bu komut dosya yazma izni verir. `--auto-model` kodlayıcıyı belirler. `--mode auto` ise görevin tek ajanla mı, orkestrayla mı çalışacağını seçer. İlk incelemeyi salt okunur yapmak ve sonra dar kapsamlı bir düzeltme istemek için aşağıdaki sırayı izle.
+
+```bash
+modai --no-internet --read-only "Sipariş toplamını hesaplayan fonksiyonu ve ilgili testleri bul."
+modai --low-memory --num-ctx 6144 --model lmstudio:google/gemma-4-e2b \
+  --auto-rollback --allow-write "pricing.py dosyasındaki yuvarlama hatasını düzelt. Testleri değiştirme ve doğrula."
+```
+
+### Proje belleği
+
+```bash
+modai --remember "Bu projede TypeScript ve React kullanıyoruz."
+modai --memory
+modai --graph
+modai --graph pricing.py
+modai --recall "yuvarlama"
+```
+
+**Kalıcı kararlar** için `--remember` kullan. **Uzun görev geçmişi** için görevi `--long-memory` ile başlat. `--low-memory` bu özelliği de açar. Kararları ve mimari özeti `--memory`, dizine alınmış geçmişten kısa alıntıları `--recall` gösterir. Aynı komutlar etkileşimli ekranda `/remember`, `/memory`, `/graph` ve `/recall` olarak da kullanılabilir.
+
+### Performans paneli
+
+```bash
+modai --performance
+modai --live
+modai --list-runs
+modai --inspect-run RUN_ID
+```
+
+İkinci terminali aynı proje klasöründe aç. `--live` önce çalışan görevi, yoksa son görevi seçer. `--live RUN_ID` ile belirli bir görevi izle. Panel aşamayı, modeli, turu, aracı, değişen dosyaları, doğrulamayı, bağlamı ve token tüketimini iki saniyede bir okur. Ctrl+C yalnızca izlemeyi kapatır. Çıktı dosyaya yönlendirilirse tek görüntü alınır. Panel model çağırmaz.
+
+### 8.192 tokenlık pencereyle uzun süreli çalışma
+
+| Kaynak | Nasıl kullanılır? |
+| --- | --- |
+| Aktif bağlam | Model tek istekte yalnızca kendi penceresine sığan içeriği görür. Düşük bellek modunda üst sınır 8.192, örnekte 6.144 token. |
+| Oturum kaydı | Araç çıktıları ve görev adımları yerel JSONL dosyasına eklenir. Devam ederken son sıkıştırılmış bağlam ve sonraki adımlar okunur. |
+| Aranabilir geçmiş | SQLite FTS5, yaklaşık 1.900 karakterlik ve 100 karakter örtüşen parçaları saklar. Yeni kayıtlar dosya konumundan başlayarak eklenir. Ek bir model veya harici veritabanı gerekmez. |
+| Geri çağırma | Görev başında ve bağlam sıkıştırılınca anahtar sözcüklerle en fazla dört parça seçilir. Boş bütçeye göre en fazla 1.600 karakter aktarılır. Geçmişteki öneriler güncel dosya ve testlerle kontrol edilir. |
+| Proje grafiği | Python tanımları ve yerel importlar ile JS/TS tanımları ve göreli importlar taranır. `used_by` değişiklikten etkilenebilecek dosyaları gösterir. Dinamik importlar ve özel takma adlar eksik kalabilir. Tarama en fazla 600 dosya ve 8 MB kaynakla sınırlıdır. |
+
+Bir milyon tokenlık geçmişi **diskte aramak** mümkündür. Bu, modelin yerel bağlam sınırını büyütmez. `estimated_tokens` değeri karakter sayısının dörde bölünmesiyle tahmin edilir. Anahtar sözcük araması eş anlamlıları kaçırabilir. Uzun projelerde benzersiz özellik, dosya, fonksiyon ve hata adlarını kullan. Kritik kararları ayrıca kaydet.
+
+Arşiv proje yolu ve gizlilik profiline göre ayrılır. Yeni görevler önceki başarılı oturumlardan yararlanır. `--recall` tamamlanmamış kayıtları da gösterir. Geçmişe yalnızca arşiv açıkken dizine alınan mesajlar eklenir. Kararlar ve arama dizini `~/.modai/projects/` altında, oturumlar ve geri alma kopyaları uygulamanın `memory/runs/` dizinindedir. Düz metin kayıtlar kod ve araç çıktılarını içerebilir. Hassas bilgi kaydetme. Ayrı projeler için ayrı dizinler kullan.
+
+### Az bellekle güvenilir çalışma
+
+- `--low-memory` LM Studio için dinamik yüklemeyi ve uzun belleği açar, uygulamanın internet araştırmasını ve bulut kullanımını kapatır. Bir yanıta en fazla 2.048 token ayrılır. Proje betiklerinin ağ erişimi işletim sistemi düzeyinde engellenmez.
+- `--dynamic-load` tek başına da kullanılabilir. Yerel LM Studio sunucusu, varsayılan 1234 portu ve terminalde çalışan `lms` komutu gerekir. Model önceden indirilmiş olmalıdır. Tüm seçili modeller LM Studio kimliği kullanmalıdır. Ollama için `--long-memory --no-internet` kullan.
+- MODAI kendi yüklediği modele benzersiz kimlik ve bir işlem yuvası verir. Model değişirken ve görev biterken kendi örneğini boşaltır. Dışarıdan yüklenen aynı modeli mevcut ayarlarıyla kullanabilir. Başka bir model açıksa onu kapatmadan duraklar. Model geçişi için LM Studio'da gereksiz modelleri önceden boşalt.
+- `--auto-rollback` açıkken ajan, yazma, ekleme ve düzenleme araçlarıyla değiştirdiği dosyaların önceki baytlarını saklar. Proje testi veya tarayıcı denetimi geçtiğinde yeni kontrol noktası oluşur. Son doğrulama başarısız olur ve görev müdahale gerektirirse henüz doğrulanmamış değişiklikler geri alınır. İlk başarılı kontrolden önce başlangıç durumu kullanılır. Dışarıdan değişmiş bir dosya algılanırsa geri alma durur. Duraklatma sırasında dosyalar korunur.
+- Geri alma dosya başına atomiktir. Testlerin, kabuk komutlarının veya diğer süreçlerin yazdıkları ve yeni klasörler kapsam dışındadır. Önceden var olan 8 MB üzerindeki dosyalar bu modda değiştirilmez. Uzun çalışmalarda ayrıca Git kontrol noktaları oluştur.
+
+### Sorun giderme
+
+| Belirti | İlk adım |
+| --- | --- |
+| Model görünmüyor | `modai --list-models` ve `lms ps` ile sunucuyu ve tam kimliği kontrol et. `modai doctor` ile yanıt ve araç desteğini dene. |
+| Bellek baskısı veya takas nedeniyle durakladı | Diğer ağır uygulamaları ve kullanmadığın modelleri kapat. `modai --low-memory --num-ctx 6144 --resume RUN_ID` ile aynı görevi sürdür. Baskı sürerse daha küçük model seç. |
+| Bağlam doluyor | `modai --compact RUN_ID` komutunu duraklatılmış bir görev için çalıştır. Ardından `modai --long-memory --resume RUN_ID` kullan. Dosya ve işlev adlarını belirterek işi küçük adımlara böl. |
+| Test çalışmadı | `modai --inspect-run RUN_ID` içindeki kontrolleri incele. Orkestrada proje komutlarına yalnızca betikleri inceledikten sonra `--trust-project-commands` ile izin ver. |
+| Geri alma durdu | Dosya farkını `git diff` ile incele. `rollback` kaydındaki dosya ve hata bilgilerini kontrol et. Dışarıdan yapılan değişikliği koru. |
+
 ## Why MODAI
 
 - Local-first: project files and model prompts go to the local Ollama endpoint by default.
@@ -107,7 +193,7 @@ modai --performance
 
 ### Kodlayıcı ve inceleme modeli
 
-`--auto-model` görev metninden geriye uyumluluk, çok dosyalı değişiklik veya hata onarımı türünü tahmin eder. Yerel katalogdaki modelleri o türe ait son ölçüm grubunda başarı oranı, deneme sayısı ve medyan süre sırasıyla karşılaştırır. Uygun başarılı ölçüm yoksa seçili modeli korur. Elle verilen `--model` önceliklidir. Ölçümler donanım veya yükleme ayarları değişince eskir. Karşılaştırmayı aynı koşullarda tekrarla.
+`--auto-model` görev metninden geriye uyumluluk, çok dosyalı değişiklik veya hata onarımı türünü tahmin eder. Aynı proje ve görev türünde model başına son 12 uygun sonucu kullanır. Başarılı proje testleri veya tarayıcı kontrolleri ve tamamlanma durumu birlikte değerlendirilir. Salt okunur, bulutlu, yedek modele geçmiş veya bağımsız incelemeli görevler tek model puanına katılmaz. Son karşılaştırma grubunun ağırlığı en fazla altı deneme, her proje sonucunun ağırlığı iki denemedir. Eşitlikte kanıt miktarı, ardından medyan süre kullanılır. Karşılaştırma başarısı bulunmayan bir model için en az iki proje sonucu ve en az bir başarı gerekir. Uygun başarılı ölçüm yoksa seçili modeli korur. Elle verilen `--model` önceliklidir. Ölçümler donanım veya yükleme ayarları değişince eskir. Karşılaştırmayı aynı koşullarda tekrarla.
 
 Otomatik seçimde ikinci başarılı model varsa yedek olur. Elle de yedek belirleyebilirsin. Tekrarlanan boş veya hatalı araç yanıtları, geçici bağlantı denemelerinin tükenmesi ya da başarısız onarım sınırı sonrasında en fazla bir kez aynı oturumdan devam edilir. Dosyalar, izinler ve toplam token sayısı korunur. Duraklatma veya proje komutu izninin eksikliği model değişimini tetiklemez. `modai --inspect-run RUN_ID` çıktısındaki `model_plan` alanında seçim ve geçiş nedeni görünür.
 
@@ -219,7 +305,7 @@ modai --num-ctx 8192 "TASK"
 modai --num-ctx 16384 "TASK"
 ```
 
-For an M1 Pro with 16 GB unified memory, begin with the project’s recommended 9B-class Qwen coding model at `num_ctx=8192`. Use `16384` only when a repository truly needs the larger live context; it reduces generation speed and available memory. MODAI’s compaction and targeted reads are designed to make 8192 useful.
+On a 16 GB machine, start with a small model and one inference slot. Try 6,144 or 8,192 tokens with local history search. Increase context only after checking available memory and running the same verification task.
 
 ### Harness and repair
 

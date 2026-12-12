@@ -58,7 +58,7 @@ def task_category(task: str) -> str:
     return "other"
 
 
-def ranked_models(models: list[str], category: str) -> list[str]:
+def ranked_models(models: list[str], category: str, recent=None) -> list[str]:
     """Only compare successful batches from the requested scenario."""
     if category not in TASKS:
         return []
@@ -68,8 +68,16 @@ def ranked_models(models: list[str], category: str) -> list[str]:
             data = json.loads(score_path(model, category).read_text(encoding="utf-8"))
             passed, attempts = int(data["passed"]), int(data["attempts"])
             seconds = float(data["median_wall_seconds"])
-            if 0 < passed <= attempts and math.isfinite(seconds) and seconds >= 0:
-                ranked.append((-passed / attempts, -attempts, seconds, model))
+            if not (0 <= passed <= attempts and math.isfinite(seconds) and seconds >= 0):
+                raise ValueError("Invalid score")
         except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            passed, attempts, seconds = 0, 0, math.inf
+        results = (recent or {}).get(model, [])
+        if not passed and (len(results) < 2 or not any(results)):
             continue
+        # Cap the influence of an old benchmark batch. Project outcomes count twice.
+        weight = min(attempts, 6)
+        wins = (weight * passed / attempts if attempts else 0) + 2 * sum(results)
+        total = weight + 2 * len(results)
+        ranked.append((-wins / total, -total, seconds, model))
     return [item[-1] for item in sorted(ranked)]

@@ -132,3 +132,30 @@ def performance(workspace: Path, runs: Path, snapshot, language: str) -> list[st
     free = f"{snapshot.free_percent}%" if snapshot.free_percent is not None else "—"
     lines.append(f"RAM {total} · {free} " + ("şu an boş" if tr else "free now"))
     return lines
+
+
+def outcomes(workspace: Path, runs: Path, category: str) -> dict:
+    """Bounded evidence from completed local coding checks, excluding infra failures."""
+    results = {}
+    for state in history(workspace, runs):
+        plan = state.get("model_plan")
+        if (not isinstance(plan, dict) or plan.get("category") != category
+                or not state.get("write_allowed") or state.get("cloud_allowed") or plan.get("review")
+                or plan.get("switched") or not isinstance(state.get("model"), str)):
+            continue
+        previous = state.get("rollback")
+        evidence = state["verification"]
+        if isinstance(previous, dict) and evidence.get("verdict") == "MISSING":
+            evidence = previous.get("failed_checks", evidence)
+        if not isinstance(evidence, dict) or not isinstance(evidence.get("checks"), list):
+            continue
+        checks = [c for c in evidence["checks"] if isinstance(c, dict)]
+        if not any(c.get("name") in {"pytest", "go test", "cargo test", "browser_quality",
+                                    "npm test", "pnpm test", "yarn test", "bun test"} for c in checks):
+            continue
+        if not verified(state) and evidence.get("verdict") != "FAIL":
+            continue
+        group = results.setdefault(state["model"], [])
+        if len(group) < 12:
+            group.append(verified(state))
+    return results

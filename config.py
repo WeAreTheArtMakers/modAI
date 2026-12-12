@@ -66,12 +66,15 @@ class Settings:
 
     lmstudio_host: str = "http://127.0.0.1:1234"
 
+    long_memory: bool = False
+    dynamic_load: bool = False
+    auto_rollback: bool = False
     auto_model: bool = False
     fallback_model: str = ""
     review_model: str = ""
 
     def validate(self) -> None:
-        if not isinstance(self.auto_model, bool) or not all(
+        if not all(isinstance(x, bool) for x in (self.auto_model, self.dynamic_load, self.auto_rollback, self.long_memory)) or not all(
                 isinstance(value, str) for value in (self.fallback_model, self.review_model)):
             raise ValueError("Invalid local model routing settings")
         if self.privacy_profile not in PRIVACY_PROFILES:

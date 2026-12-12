@@ -20,7 +20,7 @@ class ModelPhase:
                 if self._reduced_context_retry and self._runtime_reduced_ctx:
                     gen_kw["_reduced_context"] = True
                 response = self.runtime.generate(
-                    self._messages,
+                    self._prompt(schemas),
                     schemas,
                     **gen_kw,
                 )

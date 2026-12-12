@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from modai.models.residency import ModelSlot
 from modai.models.local import local_client, local_http
 from modai.models.lmstudio import PREFIX
 from modai.models.ollama import OllamaRuntime
@@ -22,12 +23,18 @@ def diagnose(settings: Any, client: Any = None) -> dict[str, Any]:
     package = "httpx" if lmstudio else "ollama"
     server = "LM Studio server" if lmstudio else "Ollama server"
     owned = client is None
+    slot = None
     try:
         add(package, "PASS", importlib.metadata.version(package))
         if owned:
             client = local_client(settings, settings.model, timeout=min(settings.model_timeout_seconds, 90))
         client.list()
         add(server, "PASS", settings.lmstudio_host if lmstudio else settings.host)
+        if lmstudio and owned and getattr(settings, "dynamic_load", False):
+            slot = ModelSlot(settings.lmstudio_host, settings.model_timeout_seconds,
+                             lambda level, text: add("Model slot", "WARN", text) if level == "warn" else None)
+            slot.activate(client, settings.model, settings.context_size)
+            add("Model slot", "PASS", "managed" if slot.owned else "borrowed")
         client.show(settings.model)
         add("Model available", "PASS", settings.model)
         runtime = OllamaRuntime(client, settings.model, options={"think": False, "num_ctx": 2048,
@@ -50,6 +57,8 @@ def diagnose(settings: Any, client: Any = None) -> dict[str, Any]:
     except Exception as exc:
         add("Runtime probe", "FAIL", f"{type(exc).__name__}: {exc}")
     finally:
+        if slot:
+            slot.close()
         if owned and client is not None:
             local_http(client).close()
     required = [package, server, "Model available", "Streaming", "Visible response", "Tool calling"]
