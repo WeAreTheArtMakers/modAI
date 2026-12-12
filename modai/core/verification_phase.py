@@ -110,6 +110,14 @@ class VerificationPhase:
                 self._visual_result = {'verdict': 'UNAVAILABLE',
                     'reason': self._visual_result.get('reason', 'No capable independent vision review was run')}
                 visual_check.details = dict(self._visual_result)
+        if self.work_plan:
+            from modai.core.work_plan import missing_targets
+            from modai.quality.project import CheckResult
+            missing = missing_targets(self.work_plan, self.coding_tools.mutated_paths, self.workspace)
+            if missing:
+                report.checks.append(CheckResult("work_plan", "FAIL",
+                    [f"required file is missing or empty: {name}" for name in missing]))
+                report.verdict = "FAIL"
         if (self.coding_tools.checkpoints and report.verdict == "PASS"
                 and any(c.verdict == "PASS" and c.name in {"pytest", "go test", "cargo test", "browser_quality",
                                                              "npm test", "pnpm test", "yarn test", "bun test"}

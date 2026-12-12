@@ -4,12 +4,14 @@ import difflib
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 from .policy import ToolPolicy
+from modai.core.continuity import change_example, fingerprint
 from modai.core.checkpoints import Checkpoints, replace_bytes
 from modai.security import redact, sensitive_path
 
@@ -38,6 +40,8 @@ class CodingTools:
         self.privacy_profile = privacy_profile
         self.mutated_paths: set[str] = set()
         self.checkpoints: Checkpoints | None = None
+        self.experience = None
+        self.repair_examples = None
 
     def _path(self, value: str = ".", *, must_exist: bool = False) -> Path:
         candidate = (self.workspace / value).resolve()
@@ -131,7 +135,12 @@ class CodingTools:
     def _atomic_write(self, target: Path, data: bytes) -> None:
         if self.checkpoints:
             self.checkpoints.before_write(target, data)
+        example = ""
+        if self.repair_examples is not None and target.is_file() and target.stat().st_size <= 64000:
+            example = change_example(target.read_text(encoding="utf-8", errors="replace"), data.decode("utf-8", "replace"))
         replace_bytes(target, data, target.stat().st_mode if target.exists() else 0o600)
+        if example:
+            self.repair_examples[self._relative(target)] = example
 
     def write(self, path: str, content: str) -> dict[str, Any]:
         if len(content.encode("utf-8")) > 2_000_000:
@@ -175,6 +184,25 @@ class CodingTools:
     def edit(self, path: str, edits: list[dict[str, str]]) -> dict[str, Any]:
         target = self._path(path, must_exist=True)
         raw = target.read_bytes()
+        name = self._relative(target)
+        key = fingerprint(name, raw, edits) if self.experience else ""
+        if self.experience:
+            try:
+                if self.experience.rejected(key):
+                    raise ValueError("Repeated failed edit with identical file and arguments. Read current lines and choose a different exact match.")
+            except sqlite3.Error:
+                self.experience = None
+        try:
+            return self._edit_text(path, target, raw, edits)
+        except ValueError as exc:
+            if self.experience and ("old text" in str(exc) or "edits overlap" in str(exc)):
+                try:
+                    self.experience.reject(key, name, str(exc))
+                except sqlite3.Error:
+                    self.experience = None
+            raise
+
+    def _edit_text(self, path, target, raw, edits):
         bom = raw.startswith(b"\xef\xbb\xbf")
         text = raw[3:].decode("utf-8") if bom else raw.decode("utf-8")
         newline = "\r\n" if "\r\n" in text else "\n"
@@ -219,10 +247,16 @@ class CodingTools:
         if argv[0] in {"python", "python3"}:
             argv = [sys.executable, *argv[1:]]
         log_path = self.log_dir / f"command-{len(list(self.log_dir.glob('command-*.log'))) + 1:04d}.log"
+        env = None
+        if argv[:3] == [sys.executable, "-m", "pytest"]:
+            # Python's timestamp cache can accept same-size edits within one second.
+            # Isolate imports without deleting user caches or writing new bytecode.
+            env = dict(os.environ, PYTHONPYCACHEPREFIX=str(log_path.with_suffix(".cache").resolve()),
+                       PYTHONDONTWRITEBYTECODE="1")
         descriptor = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(descriptor, "wb") as log:
-                process = subprocess.run(argv, cwd=self.workspace, stdout=log, stderr=subprocess.STDOUT,
+                process = subprocess.run(argv, cwd=self.workspace, env=env, stdout=log, stderr=subprocess.STDOUT,
                                          timeout=max(1, min(int(timeout), 900)), check=False)
         finally:
             # Also scrub timeout/failure logs; keep auxiliary output bounded.

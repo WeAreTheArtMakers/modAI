@@ -86,6 +86,55 @@ Bir milyon tokenlık geçmişi **diskte aramak** mümkündür. Bu, modelin yerel
 
 Arşiv proje yolu ve gizlilik profiline göre ayrılır. Yeni görevler önceki başarılı oturumlardan yararlanır. `--recall` tamamlanmamış kayıtları da gösterir. Geçmişe yalnızca arşiv açıkken dizine alınan mesajlar eklenir. Kararlar ve arama dizini `~/.modai/projects/` altında, oturumlar ve geri alma kopyaları uygulamanın `memory/runs/` dizinindedir. Düz metin kayıtlar kod ve araç çıktılarını içerebilir. Hassas bilgi kaydetme. Ayrı projeler için ayrı dizinler kullan.
 
+### Küçük modelle uzun bir projeyi yönetme
+
+Örnekte bir sipariş hesabındaki hatayı ele alıyoruz. Terminali temiz bir Git deposunun kökünde aç. Örnek dosya adını ve beklenen davranışı kendi projene uyarla. Önce kararları kaydet ve planı model yüklemeden incele.
+
+```bash
+modai --remember-architecture "Para tutarları tam sayı kuruş olarak saklanır."
+modai --remember-module prices.py "Ara toplam tüm kalemleri içerir. İndirimler negatif tutardır."
+modai --knowledge "prices.py"
+modai --plan "prices.py içindeki ara toplamı düzelt. Testleri değiştirme. Sonucu doğrula."
+```
+
+Düşük bellek için bir kodlayıcı ve tek görevle başla. Aşağıdaki komut güvenilen bir projenin testlerini çalıştırabilir. LM Studio sunucusunun açık, Gemma'nın indirilmiş ve diğer modellerin boşaltılmış olması gerekir.
+
+```bash
+modai --model lmstudio:google/gemma-4-e2b --mode solo --low-memory \
+  --num-ctx 6144 --model-timeout 600 --autonomous --cycles 2 --max-hours 2 \
+  --isolate --auto-rollback --allow-write \
+  "prices.py içindeki ara toplamı düzelt. Üçüncü kalem de toplama katılmalı. Testleri değiştirme. Sonucu doğrula."
+```
+
+İkinci terminalde aynı proje dizininde ilerlemeyi ve sonuçları incele. `RUN_ID` yerine ekranda görünen görev kimliğini yaz.
+
+```bash
+modai --live
+modai --inspect-run RUN_ID
+modai --knowledge "prices.py"
+modai --capabilities
+```
+
+#### Sekiz özellik nasıl birlikte çalışır?
+
+1. **Hiyerarşik bellek.** `--remember` proje kararını, `--remember-architecture` mimari kuralı, `--remember-module` dosya veya klasör notunu kaydeder. `--knowledge` son 100 kayıtlı değişiklikten en fazla yedi günlük özeti ve ilgili modülleri gösterir. Dosya adıyla aramada eski bir eşleşme yeni ve ilgisiz kayıtlardan önce gelir. Proje kararları aynı proje yolunda paylaşılır. Modül ve mimari notları arşivin gizlilik profiline bağlıdır.
+2. **Görev parçalama.** `--decompose`, `--low-memory` veya `--autonomous` ile inceleme, en çok 12 iş adımı ve son doğrulama izlenir. Türkçe ve İngilizce eylemlerle dosya adları ipucu olarak kullanılır. Açıkça oluşturulması istenen yeni dosya eksikse doğrulama başarısız olur. `changed` dosyada değişiklik olduğunu, `unconfirmed` adımın ayrıca incelenmesi gerektiğini gösterir. Doğal dildeki tüm koşulların sağlandığını anlamak için kabul testleri yaz.
+3. **Başarısızlık belleği.** Uzun bellek son 500 hatalı metin eşleşmesini veya örtüşen düzenlemeyi hatırlar. Dosya içeriği ve düzenleme aynıysa tekrar engellenir. Dosya ya da istek değişince yeni deneme yapılabilir.
+4. **Anlama göre arama.** LM Studio'da `text-embedding-nomic-embed-text-v1.5` indirilmişse `modai --semantic --knowledge "Oturum kaç dakika açık kalır?"` komutunu dene. Göreve de `--semantic` eklenebilir. En fazla 32 yakın tarihli karar ve onarım arasından üç aday sıralanır. Kodlayıcıya en iyi aday kısa bir ipucu olarak verilir. Arşivin tamamında kelime aramak için `--recall` kullan. Başka bir model açıksa ek model yüklenmez. Nomic yoksa normal yerel bellek kullanılır.
+5. **Testlerden öğrenme.** Bir test başarısız olduğunda hata özeti ve sonraki kısa değişiklik kaydedilir. Aynı test takımı geçip görev tamamlanırsa `lessons` alanında görünür. Sonraki görevde ajan benzer örneği kontrol edebilir. Bu işlem model ağırlıklarını değiştirmez. Geçmiş bir onarımı otomatik uygulamaz.
+6. **Ayrı Git kopyası.** `--isolate` temiz HEAD'in sığ yerel kopyasında çalışır. Git'in izlemediği bağımlılıklar, ortam dosyaları ve yerel ayarlar kopyalanmaz. Kaynak dizin olduğu gibi kalır. Bu bir işletim sistemi sanal alanı değildir. Testler makinenin izinleriyle çalışır. Başarılı doğrulamadan sonra ajan tarafından değiştirilen dosyalar için `changes.patch` üretilir. Kopya diskte saklanır. Testi olmayan bir projede PASS yalnızca mevcut denetimleri kapsar.
+7. **Model yetenek tablosu.** `--capabilities` proje, dil ve görev türüne göre model başına en fazla 12 uygun sonucun başarı sayısını ve başarılı denemelerin medyan süresini gösterir. `--auto-model` aynı dil ve görev türünde en az iki sonuç varsa bu örneklemi genel proje geçmişine tercih eder. Yeterli ölçüm yoksa elle seçilmiş çalışan modeli korumak için `--model` kullan.
+8. **Sınırlı otonom devam.** Uygulamanın internet ve bulut kullanımı kapatılır. Her tur sınırında değişmiş dosyaların içerik özeti karşılaştırılır. Yeni içerik veya geçici bellek baskısı varsa en çok `--cycles` kadar ek deneme yapılır (varsayılan 3, aralık 1–12). Baskıda MODAI kendi yüklediği modeli bırakıp 20 saniyeye kadar bekler. Süre bütçesi çağrı başına geçerlidir ve turlar arasında kontrol edilir. Devam eden model isteği veya test süre sınırını aşabilir. Yetki, model yükleme ya da tekrarlanan düzenleme hatasında sınırsız döngüye girilmez.
+
+Etkileşimli ekranda `/plan GÖREV`, `/knowledge SORGU` ve `/capabilities` aynı bilgileri verir. Duraklamadan sonra `modai --autonomous --cycles 1 --low-memory --num-ctx 6144 --resume RUN_ID` ile kayıtlı kopyada devam edebilirsin. Başarılı görevde `--inspect-run` çıktısındaki `patch` yolunu kullan. Önce içeriği ve uygulanabilirliğini incele. Son komut özgün çalışma dizinini değiştirir.
+
+```bash
+PATCH="/tam/yol/changes.patch"
+cat "$PATCH"
+git apply --check "$PATCH"
+git apply "$PATCH"
+```
+
 ### Az bellekle güvenilir çalışma
 
 - `--low-memory` LM Studio için dinamik yüklemeyi ve uzun belleği açar, uygulamanın internet araştırmasını ve bulut kullanımını kapatır. Bir yanıta en fazla 2.048 token ayrılır. Proje betiklerinin ağ erişimi işletim sistemi düzeyinde engellenmez.
@@ -99,6 +148,8 @@ Arşiv proje yolu ve gizlilik profiline göre ayrılır. Yeni görevler önceki 
 | Belirti | İlk adım |
 | --- | --- |
 | Model görünmüyor | `modai --list-models` ve `lms ps` ile sunucuyu ve tam kimliği kontrol et. `modai doctor` ile yanıt ve araç desteğini dene. |
+| İlk yanıt çok yavaş | LM Studio'da model durumunu ve `modai --live` ekranını kontrol et. Yanıt süresi aşılırsa `modai --model-timeout 600 --resume RUN_ID` ile sürdür. |
+| Yükleme sırasında motor kapanıyor veya mimari tanınmıyor | LM Studio çalışma zamanı ile model biçiminin uyumluluğunu kontrol et. Çalıştığı doğrulanmış bir modele geçmek için `modai --model lmstudio:google/gemma-4-e2b --low-memory --num-ctx 6144 --resume RUN_ID` kullan. |
 | Bellek baskısı veya takas nedeniyle durakladı | Diğer ağır uygulamaları ve kullanmadığın modelleri kapat. `modai --low-memory --num-ctx 6144 --resume RUN_ID` ile aynı görevi sürdür. Baskı sürerse daha küçük model seç. |
 | Bağlam doluyor | `modai --compact RUN_ID` komutunu duraklatılmış bir görev için çalıştır. Ardından `modai --long-memory --resume RUN_ID` kullan. Dosya ve işlev adlarını belirterek işi küçük adımlara böl. |
 | Test çalışmadı | `modai --inspect-run RUN_ID` içindeki kontrolleri incele. Orkestrada proje komutlarına yalnızca betikleri inceledikten sonra `--trust-project-commands` ile izin ver. |

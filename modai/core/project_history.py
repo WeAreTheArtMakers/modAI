@@ -10,6 +10,9 @@ from statistics import median
 from modai.security import redact, secure_atomic_text, sensitive_path
 
 
+TESTS = {"pytest", "go test", "cargo test", "browser_quality", "npm test", "pnpm test", "yarn test", "bun test"}
+
+
 def _notes_path(workspace: Path) -> Path:
     key = hashlib.sha256(str(workspace.resolve()).encode()).hexdigest()
     return Path.home() / ".modai" / "projects" / f"{key}.json"
@@ -134,14 +137,12 @@ def performance(workspace: Path, runs: Path, snapshot, language: str) -> list[st
     return lines
 
 
-def outcomes(workspace: Path, runs: Path, category: str) -> dict:
-    """Bounded evidence from completed local coding checks, excluding infra failures."""
-    results = {}
+def tested_runs(workspace: Path, runs: Path):
+    """Share a single evidence rule between automatic routing and the capability table."""
     for state in history(workspace, runs):
         plan = state.get("model_plan")
-        if (not isinstance(plan, dict) or plan.get("category") != category
-                or not state.get("write_allowed") or state.get("cloud_allowed") or plan.get("review")
-                or plan.get("switched") or not isinstance(state.get("model"), str)):
+        if (not isinstance(plan, dict) or not state.get("write_allowed") or state.get("cloud_allowed")
+                or plan.get("review") or plan.get("switched") or not isinstance(state.get("model"), str)):
             continue
         previous = state.get("rollback")
         evidence = state["verification"]
@@ -149,13 +150,29 @@ def outcomes(workspace: Path, runs: Path, category: str) -> dict:
             evidence = previous.get("failed_checks", evidence)
         if not isinstance(evidence, dict) or not isinstance(evidence.get("checks"), list):
             continue
-        checks = [c for c in evidence["checks"] if isinstance(c, dict)]
-        if not any(c.get("name") in {"pytest", "go test", "cargo test", "browser_quality",
-                                    "npm test", "pnpm test", "yarn test", "bun test"} for c in checks):
-            continue
         if not verified(state) and evidence.get("verdict") != "FAIL":
+            continue
+        if not any(isinstance(c, dict) and c.get("name") in TESTS
+                   and c.get("verdict", evidence.get("verdict")) in ("PASS", "FAIL")
+                   for c in evidence["checks"]):
+            continue
+        paths = evidence.get("changed_paths") or state.get("changed_paths") or []
+        yield state, paths if isinstance(paths, list) else []
+
+
+def outcomes(workspace: Path, runs: Path, category: str, language="unknown") -> dict:
+    """Prefer language-specific outcomes when two or more observations exist."""
+    from modai.core.work_plan import language as detect_language
+    results, specific = {}, {}
+    for state, paths in tested_runs(workspace, runs):
+        if state["model_plan"].get("category") != category:
             continue
         group = results.setdefault(state["model"], [])
         if len(group) < 12:
             group.append(verified(state))
+        if language != "unknown" and detect_language(paths) == language:
+            group = specific.setdefault(state["model"], [])
+            if len(group) < 12:
+                group.append(verified(state))
+    results.update({model: rows for model, rows in specific.items() if len(rows) >= 2})
     return results

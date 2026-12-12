@@ -60,7 +60,7 @@ def task_category(task: str) -> str:
 
 def ranked_models(models: list[str], category: str, recent=None) -> list[str]:
     """Only compare successful batches from the requested scenario."""
-    if category not in TASKS:
+    if category not in TASKS and (category != "other" or not recent):
         return []
     ranked = []
     for model in set(models):

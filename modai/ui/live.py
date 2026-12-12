@@ -23,6 +23,12 @@ def panel(state, run_id):
              f"turn {activity.get('turn', 0)} · {activity.get('event', '')} · {activity.get('tool', '')}",
              f"tokens · local {usage.get('local_tokens', 0)} · cloud {usage.get('cloud_tokens', 0)}",
              f"context {activity.get('total', '—')}/{activity.get('limit', '—')} · recall {activity.get('hits', 0)}"]
+    if state.get("work_plan"):
+        lines.append(" · ".join(f"{x.get('target',x['kind'])} {x['status']}" for x in state["work_plan"]))
+    if state.get("cycles_used") or state.get("cycles_left"):
+        lines.append(f"cycles used {state.get('cycles_used',0)} · remaining {state.get('cycles_left',0)}")
+    if state.get("checkout"):
+        lines.append(state.get("patch") or state["checkout"])
     if stages:
         lines.append(" · ".join(f"{key} {stages[key]}" for key in
                                ("research", "code", "verify", "review", "repair", "final_verify") if key in stages))

@@ -28,10 +28,15 @@ class ModelSlot:
         try:
             result = subprocess.run([self.cli, *args], timeout=self.timeout, check=False,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL)
+                                    stderr=subprocess.PIPE)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise InferencePaused(f"lms {args[0]} failed: {exc}") from exc
         if result.returncode:
+            detail = (result.stderr or b"").decode(errors="replace").lower()
+            if "unknown model architecture" in detail:
+                raise InferencePaused("LM Studio runtime does not recognize this model architecture. Try another model or runtime.")
+            if "sigsegv" in detail or "segmentation fault" in detail or result.returncode in (-11, 139):
+                raise InferencePaused("LM Studio engine crashed while loading. Check runtime compatibility or select another model.")
             raise InferencePaused(f"lms {args[0]} failed. Check lms ps and LM Studio memory settings.")
 
     def _release(self):
@@ -40,7 +45,7 @@ class ModelSlot:
             self.event("detail", f"UNLOAD · {self.active}")
         self.active = self.owned = None
 
-    def activate(self, client: LMStudioClient, name: str, context: int):
+    def acquire(self):
         if self.lock is None:
             directory = Path.home() / ".modai"
             directory.mkdir(mode=0o700, exist_ok=True)
@@ -51,6 +56,9 @@ class ModelSlot:
                 self.lock.close()
                 self.lock = None
                 raise InferencePaused("Another MODAI run is using LM Studio. Resume when it finishes.") from exc
+
+    def activate(self, client: LMStudioClient, name: str, context: int):
+        self.acquire()
         catalog = client.list()["models"]
         loaded = {row["model"] for row in catalog if row["loaded"]}
         if self.owned and PREFIX + self.owned not in loaded:
