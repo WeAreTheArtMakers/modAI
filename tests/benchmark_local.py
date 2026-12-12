@@ -73,7 +73,8 @@ performance guarantees or testimonials. Install: clone repository, ./setup.sh,
     agent = Orchestrator(settings, event=event)
     try:
         with patch('orchestrator.RUNS', root / '.benchmark_run'):
-            agent.run_task(args.task)
+            # The built-in repair scenario explicitly grants edits inside its temporary project.
+            agent.run_task(args.task, write_allowed=True if args.python_repair else None)
     except KeyboardInterrupt:
         print('Benchmark interrupted; reporting checkpoint instead of claiming completion.', flush=True)
     state = json.loads(next((root / '.benchmark_run').glob('*/state.json')).read_text())

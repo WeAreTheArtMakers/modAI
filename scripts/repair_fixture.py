@@ -6,7 +6,7 @@ from pathlib import Path
 
 TASK = (
     "Fix merge_ranges in intervals.py. Merge overlapping half-open intervals, keep "
-    "touching intervals separate, and return a sorted list without changing the input. "
+    "touching intervals separate, and return a sorted list. Preserve the original input list. "
     "Only edit intervals.py. Read test_intervals.py and verify the fix."
 )
 
