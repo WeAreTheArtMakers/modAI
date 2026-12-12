@@ -9,11 +9,11 @@ def successful_result(result: Any) -> bool:
 
 def select_tools(*, repair: bool, structural: bool, force_write: bool,
                  mutated: bool, bash_disabled: bool, available: set[str],
-                 fast_bootstrap: bool = False) -> set[str] | None:
+                 fast_bootstrap: bool = False, existing_targets: bool = False) -> set[str] | None:
     if repair:
         names = {'read', 'grep', 'edit'} | ({'write'} if structural else set())
     elif force_write and not mutated:
-        names = {'write'}
+        names = {'edit', 'read', 'grep'} if existing_targets else {'write'}
     elif fast_bootstrap and not mutated:
         names = {'read', 'ls', 'write', 'load_skill'}
     else:

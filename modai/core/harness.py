@@ -14,7 +14,7 @@ from modai.security import redact
 from modai.orchestration.delegation import ReadOnlyDelegate
 from modai.core.contracts import acceptance_contract, infer_contract
 from modai.core.evidence import SharedEvidenceCache
-from modai.core.work_plan import focus
+from modai.core.work_plan import focus, work_plan
 from modai.quality.project import ProjectVerifier, project_instructions, project_snapshot
 from modai.tools.coding import (
     MODEL_WRITE_MAX_CHARS,
@@ -427,7 +427,25 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
 
     def run(self, *, resume: bool = False) -> HarnessResult:  # noqa: C901
         self._started_at = time.monotonic()
+        writable = self.coding_tools.policy.capabilities.write
+        plan = self.work_plan or work_plan(self.task, self.workspace, writable, self.privacy_profile)
+        targets = [step["target"] for step in plan if step.get("target")]
+        repair_request = (re.search(r"\b(?:fix|repair|debug|onar|düzelt)\w*\b", self.task, re.I)
+                          and not re.search(r"\b(?:create|scaffold|oluştur|yeni)\w*\b", self.task, re.I))
+        existing = writable and (all((self.workspace / t).is_file() for t in targets)
+                                 if targets else bool(repair_request))
+        edit_hint = ("IMPLEMENTATION PHASE\nExisting files. Use edit with a short, unique old substring "
+                     "and its corrected replacement. Omit display line numbers. Make one edit per call. "
+                     "If the relevant line was truncated, use a targeted grep or read. Do not rewrite whole files.")
         self._messages = self.session.messages() if resume else []
+        resume_edit = False
+        if existing and not self.coding_tools.mutated_paths:
+            for message in self._messages:
+                if message.get("role") == "user" and (message.get("content") == edit_hint or
+                        str(message.get("content", "")).startswith(
+                            "IMPLEMENTATION PHASE\n\nRepository inspection is complete.\nCreate a SMALL")):
+                    message["content"] = edit_hint
+                    resume_edit = True
         if resume:
             # New policy applies to an old checkpoint. Do not keep obsolete
             # size instructions or project skills whose trust was revoked.
@@ -492,7 +510,7 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
         # telemetry above is kept; this is an additional escape hatch.
         _PRE_MUTATION_TOOL_LIMIT: int = 3
         _pre_mutation_tool_calls: int = 0
-        _force_implementation: bool = False
+        _force_implementation: bool = resume_edit
         _implementation_phase_reason: str | None = None
         _path_not_found_count: int = 0
         # v4.1.4: single-shot bootstrap rescue (length-truncation only).
@@ -568,7 +586,7 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
                                     mutated=bool(self.coding_tools.mutated_paths),
                                     bash_disabled=_bash_disabled,
                                     available={s['function']['name'] for s in self.registry.schemas()},
-                                    fast_bootstrap=self._fast_bootstrap)
+                                    fast_bootstrap=self._fast_bootstrap, existing_targets=existing)
             _active_schemas = self.registry.schemas(allowed_names=_allowed)
             skill_tokens = sum(len(m['content']) // 4 for m in self.skill_messages.values())
             from .context import estimated_tokens
@@ -614,7 +632,7 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
                 # failures, repair mode, and non-length empties keep their
                 # existing handling below.
                 if (
-                    _force_implementation
+                    _force_implementation and not existing
                     and not self.coding_tools.mutated_paths
                     and not _repair_mode
                     and not _bootstrap_rescue_attempted
@@ -893,7 +911,7 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
                 # alike, across read/grep/find/ls/bash/etc. Discovery-success
                 # telemetry is kept; this is the escape hatch that tool
                 # switching cannot bypass.
-                if not self.coding_tools.mutated_paths:
+                if writable and not self.coding_tools.mutated_paths:
                     if _batch_discovery_success:
                         _discovery_successes += 1
                         if _discovery_successes == _MAX_DISCOVERY_SUCCESSES:
@@ -921,7 +939,7 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
                             )
                             nudge = {
                                 "role": "user",
-                                "content": (
+                                "content": edit_hint if existing else (
                                     "IMPLEMENTATION PHASE\n\n"
                                     "Repository inspection is complete.\n"
                                     "Create a SMALL valid first artifact now using write().\n"

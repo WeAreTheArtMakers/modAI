@@ -207,6 +207,10 @@ Laboratuvar son Git sürümünden gerçek MODAI modüllerini geçici klasöre al
 
 `--retry` başarısız konumlardaki eski değeri gizler ve benzersiz her konum için bir kez daha öneri ister. Aynı konumun önerisi farklı çiftlerde yeniden kullanılır. İlk sonuçlar `results`, yeniden sınananlar `retested` altında tutulur. Bunlar birbirinden bağımsız 100 gerçek kullanıcı hatası değildir. Aynı raporla aynı Git sürümünde devam edebilirsin. Gerekirse güvendiğin sürümün tam SHA değerini `--revision` ile belirt. Yarım kalan yanıtlar için `--batch 2` kullan.
 
+12 Aralık 2026 tarihinde `google/gemma-4-e2b` ve `659d515` kaynak sürümüyle yapılan bu kontrollü deneyde ilk geçişte 7/100 çift başarılı oldu. Model 200 yanıtın 170’inde hatalı değeri tekrarladı. İkinci geçişte, hatalı değer gizlendiğinde 20 konumdan 13’ü için doğru öneri geldi. İlk geçenler korunarak toplam 47/100 çift bütün kontrolleri geçti. 53 çift başarısız kaldı. Bu nedenle testten geçmeyen bir öneriyi projeye uygulama.
+
+Mevcut dosyalardaki onarım görevlerinde keşif sınırına gelindiğinde ajan kısa bir `edit` işlemi için yönlendirilir. Eksik satırları görmek için `read` ve `grep` kullanılabilir. Salt okunur bir görev bu aşamada yazma moduna geçmez.
+
 Ajanın dosyaları kendisi okuyup yama üretmesini sınamak için ayrı bir örnek Git projesi oluştur. Hedef klasör yeni olmalı.
 
 ```bash

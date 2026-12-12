@@ -243,3 +243,48 @@ def test_minimum_context_inspection(root):
     state = json.loads(next(orchestrator.RUNS.glob("*/state.json")).read_text())
     assert state["status"] == "completed" and state["context_budget"]["selected"] == 2048
     assert client.chat.call_args.kwargs["options"]["num_ctx"] == 2048
+
+
+@pytest.mark.parametrize("task", ["Fix a.py and b.py", "Projeyi incele ve hataları düzelt"])
+def test_existing_targets_keep_edit_after_discovery_and_resume(root, task):
+    from modai.core.harness import CodingHarness
+    from modai.models.fake import ScriptedRuntime
+    from modai.models.base import ToolCall
+    for path in ("a.py", "b.py"):
+        (root/path).write_text("x = 1\n")
+    agent = CodingHarness(runtime=ScriptedRuntime([
+        ModelResponse(tool_calls=[ToolCall("a", "read", {"path": "a.py"})]),
+        ModelResponse(tool_calls=[ToolCall("b", "read", {"path": "b.py"})]),
+        ModelResponse(tool_calls=[ToolCall("c", "edit", {"path": "a.py", "edits": [{"old": "x = 1", "new": "x = 2"}]})]),
+        ModelResponse(content="Done"),
+    ]), workspace=root, run_dir=root.parent/"case", task=task, max_auto_skills=0)
+    agent.run()
+    request = agent.runtime.requests[2]
+    assert {s["function"]["name"] for s in request["tools"]} == {"read", "grep", "edit"}
+    assert "Create a SMALL" not in str(request)
+    assert (root/"a.py").read_text() == "x = 2\n"
+    resumed = CodingHarness(runtime=ScriptedRuntime([
+        ModelResponse(tool_calls=[ToolCall("d", "edit", {"path": "b.py", "edits": [{"old": "x = 1", "new": "x = 2"}]})]),
+        ModelResponse(content="Done"),
+    ]), workspace=root, run_dir=root.parent/"resume", task=task, max_auto_skills=0)
+    resumed.session.append_message({"role": "user", "content": "IMPLEMENTATION PHASE\n\nRepository inspection is complete.\nCreate a SMALL valid first artifact now using write()."})
+    resumed.run(resume=True)
+    assert "Create a SMALL" not in str(resumed.runtime.requests[0])
+    assert (root/"b.py").read_text() == "x = 2\n"
+
+
+def test_read_only_does_not_switch_to_write_after_discovery(root):
+    from modai.core.harness import CodingHarness
+    from modai.models.fake import ScriptedRuntime
+    from modai.models.base import ToolCall
+    (root/"x.py").write_text("x = 1\n")
+    agent = CodingHarness(runtime=ScriptedRuntime([
+        ModelResponse(tool_calls=[ToolCall("a", "read", {"path": "x.py"})]),
+        ModelResponse(tool_calls=[ToolCall("b", "ls", {"path": "."})]),
+        ModelResponse(content="One module"),
+    ]), workspace=root, run_dir=root.parent/"readonly", task="Explain x.py",
+        max_auto_skills=0, write_allowed=False)
+    agent.run()
+    request = agent.runtime.requests[2]
+    assert "read" in {s["function"]["name"] for s in request["tools"]}
+    assert "IMPLEMENTATION PHASE" not in str(request)
