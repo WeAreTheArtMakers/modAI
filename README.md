@@ -75,9 +75,21 @@ Depo kökünde aşağıdaki komutu çalıştır. Model adlarını `modai --list-
 ```bash
 .venv/bin/python scripts/benchmark_models.py --python-repair \
   --model 'lmstudio:MODEL_A' --model 'lmstudio:MODEL_B' --repeat 3
+
+# Gemma 4 E2B ile üç görevi sırayla çalıştır
+modai --model lmstudio:google/gemma-4-e2b doctor
+.venv/bin/python scripts/benchmark_models.py --scenario all --model lmstudio:google/gemma-4-e2b
 ```
 
-Her denemede ajan yeni bir klasörde aynı Python hatasını onarır. Başlangıçta birbirine yalnızca uçlarından değen aralıklar yanlışlıkla birleşir. Başarılı sayılmak için ajan oturumu tamamlanmalı, proje testleri geçmeli, özgün test dosyası korunmalı, görevin kapsamı dışında dosya eklenmemeli ve düzeltilen kod çalışma klasörünün dışındaki ek örneklerde doğru sonucu üretmelidir. İnternet ve bulut bu denemelerde kapalıdır.
+Her deneme yeni bir geçici klasörde başlar. Tek görev için `--scenario repair`, `--scenario multi` veya `--scenario compat` kullan. Eski `--python-repair` seçeneği de ilk görevi çalıştırır.
+
+| Görev | Bağımsız kabul ölçütü |
+| --- | --- |
+| Hata onarımı | Yalnızca kesişen aralıkları birleştirir, girdi listesini korur. |
+| Çok dosyalı değişiklik | Fiş çıktısı toplamı ikinci modüldeki fonksiyondan alır. Kontrol, fonksiyonu farklı bir değer döndürecek şekilde değiştirerek bağlantıyı sınar. |
+| Geriye uyumluluk | Yeni parametre yalnızca adıyla verilebilir. Eski çağrılar ve varsayılan sonuç korunur. |
+
+Başarı için oturum tamamlanmalı, proje testleri ve bağımsız kontroller geçmeli, özgün test dosyası korunmalı ve kapsam dışında dosya eklenmemelidir. İnternet ve bulut kapalıdır. **Model ve parametreler** menüsünde modelin üzerine gel veya `modai --list-models` çalıştır. Her model kimliği ve görev için son grubun özeti `~/.modai/benchmarks/` altında saklanır. Başarı oranından sonraki sayılar başarılı denemelerin medyan süresi ve token tüketimidir.
 
 Terminalde yolu gösterilen `summary.json` her model için başarı sayısını, toplam denemeyi ve başarılı denemelerin medyan süresini, ilk dosya değişikliğine kadar geçen süreyi ve yerel token kullanımını içerir. Modelleri seçerken önce kaç denemenin geçtiğine bak. Tek başarılı koşudan genel bir hız sıralaması çıkarmak için yeterli veri elde edilmez.
 
@@ -85,8 +97,6 @@ Terminalde yolu gösterilen `summary.json` her model için başarı sayısını,
 
 | Öneri | Nasıl değerlendirilecek? |
 | --- | --- |
-| Kıyaslamaya çok dosyalı bir değişiklik ve geriye uyumluluk görevi eklemek | Aynı modelin üç farklı görevde kaç kez doğru değişikliği yaptığı ölçülür. |
-| Model seçme menüsünde donanıma ve görev türüne göre ölçülen sonuçları göstermek | Kullanıcı başarı sayısını, örnek sayısını ve süreyi birlikte görerek seçim yapabilir. |
 | Başarısız testten sonra onarım turuna yalnızca ilgili dosya ve hata çıktısını taşımak | Aynı hata kümesinde onarım başarısı, tur sayısı ve token tüketimi karşılaştırılır. |
 
 ## The default working loop

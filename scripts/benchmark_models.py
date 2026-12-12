@@ -8,6 +8,10 @@ import tempfile
 from pathlib import Path
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from modai.models.scores import TASKS, save_score
+
+
 def summarize(model, runs, *, python_repair=False):
     passed = [run for run in runs
               if run.get('status') == 'completed' and run.get('verification', {}).get('verdict') == 'PASS'
@@ -26,7 +30,8 @@ def main():
     parser.add_argument('--model', action='append', required=True, help='Ollama model or lmstudio:INSTANCE_ID; repeat for comparison')
     parser.add_argument('--repeat', type=int, default=1)
     fixtures = parser.add_mutually_exclusive_group()
-    fixtures.add_argument('--python-repair', action='store_true', help='Run the same Python repair and independent checks for every model')
+    fixtures.add_argument('--scenario', choices=[*TASKS, 'all'])
+    fixtures.add_argument('--python-repair', dest='scenario', action='store_const', const='repair', help='Run the same Python repair and independent checks for every model')
     fixtures.add_argument('--repair-fixture', action='store_true')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
@@ -37,20 +42,27 @@ def main():
     script = Path(__file__).resolve().parents[1]/'tests/benchmark_local.py'
     results = []
     for n, model in enumerate(args.model):
-        runs = []
-        for repetition in range(args.repeat):
-            report = root/f'model-{n}-run-{repetition}.json'
-            argv = [sys.executable, str(script), '--model', model, '--no-visual-review', '--report', str(report)]
-            if args.python_repair:
-                argv.append('--python-repair')
-            if args.repair_fixture:
-                argv.append('--repair-fixture')
-            result = subprocess.run(argv, check=False)
-            if result.returncode or not report.is_file():
-                runs.append({'status':'benchmark_error','exit_code':result.returncode})
-            else:
-                runs.append(json.loads(report.read_text(encoding='utf-8')))
-        results.append(summarize(model, runs, python_repair=args.python_repair))
+        scenarios = list(TASKS) if args.scenario == 'all' else [args.scenario]
+        for scenario in scenarios:
+            runs = []
+            for repetition in range(args.repeat):
+                suffix = f'-{scenario}' if args.scenario == 'all' else ''
+                report = root / f'model-{n}{suffix}-run-{repetition}.json'
+                argv = [sys.executable, str(script), '--model', model, '--no-visual-review', '--report', str(report)]
+                if scenario:
+                    argv.extend(['--scenario', scenario])
+                if args.repair_fixture:
+                    argv.append('--repair-fixture')
+                result = subprocess.run(argv, check=False)
+                if result.returncode or not report.is_file():
+                    runs.append({'status': 'benchmark_error', 'exit_code': result.returncode})
+                else:
+                    runs.append(json.loads(report.read_text(encoding='utf-8')))
+            summary = summarize(model, runs, python_repair=bool(scenario))
+            if scenario:
+                summary['scenario'] = scenario
+                save_score(scenario, summary)
+            results.append(summary)
     (root/'summary.json').write_text(json.dumps(results, indent=2), encoding='utf-8')
     print(json.dumps({'output':str(root),'models':results}, indent=2))
 

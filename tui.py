@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 
-Option = tuple[str, str]
+Option = tuple[str, str | list[str]]
 TEXT = {
     "tr": {
         "subtitle": "YEREL AJAN ORKESTRASYONU",
@@ -240,15 +240,18 @@ class Dashboard:
                 "",
             ))
             rows = terminal.lines
-            capacity = max(2, rows - len(lines) - len(footer) - 4)
+            description = options[selected][1]
+            details = description if isinstance(description, list) else [description]
+            capacity = max(2, rows - len(lines) - len(footer) - 3 - len(details))
             start = max(0, min(selected - capacity // 2, len(options) - capacity))
             for index in range(start, min(len(options), start + capacity)):
                 label, description = options[index]
                 prefix = "  ❯ " if index == selected else "    "
                 if index == selected:
                     lines.append(self.paint(fit(prefix + label), "GREEN", "BOLD"))
-                    if description:
-                        lines.append(self.paint(fit("      " + description), "DIM"))
+                    for detail in details:
+                        if detail:
+                            lines.append(self.paint(fit("      " + detail), "DIM"))
                 else:
                     lines.append(self.paint(fit(prefix + label), "WHITE"))
             if footer:

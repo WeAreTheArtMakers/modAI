@@ -40,6 +40,7 @@ from modai.core.harness import CodingHarness
 from modai.core.context import ContextManager
 from modai.core.session import SessionStore
 from modai.models.lmstudio import LMStudioClient, PREFIX as LM_PREFIX
+from modai.models.scores import score_lines
 from modai.models.local import local_client, local_http, ollama_client
 from modai.models.ollama import OllamaRuntime
 from modai.security import redact, secure_atomic_text
@@ -3074,6 +3075,8 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
 def _print_models(orchestrator: Orchestrator) -> None:
     for name, detail in orchestrator.model_choices():
         print(("* " if name == orchestrator.settings.model else "  ") + name + "  · " + detail)
+        for line in score_lines(name, orchestrator.settings.language):
+            print("    " + line)
 
 
 def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashboard) -> None:
@@ -3161,6 +3164,9 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
                         detail += " · " + tx("aktif", "active")
                     if name == recommended:
                         detail += " · " + tx("donanım için önerilen", "recommended for this hardware")
+                    scores = score_lines(name, ui.language)
+                    if scores:
+                        detail = [detail, *scores]
                     model_options.append((name, detail))
                 model_options.append((
                     tx("Model parametrelerini düzenle", "Edit model parameters"),

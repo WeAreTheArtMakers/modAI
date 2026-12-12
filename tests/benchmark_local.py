@@ -26,19 +26,20 @@ def main() -> None:
     parser.add_argument('--task', default='Create a modern responsive MODAI landing page in index.html with inline CSS. Read PRODUCT.md for actual product facts. No fabricated claims, pricing or testimonials. Include navigation to #features, a clear install CTA and three actual features. Keep it lightweight; implement and validate it.')
     parser.add_argument('--no-visual-review', action='store_true')
     fixtures = parser.add_mutually_exclusive_group()
-    fixtures.add_argument('--python-repair', action='store_true', help='Repair and independently check a Python interval-merging bug')
+    fixtures.add_argument('--scenario', choices=repair_fixture.FIXTURES)
+    fixtures.add_argument('--python-repair', dest='scenario', action='store_const', const='repair', help='Repair and independently check a Python interval-merging bug')
     fixtures.add_argument('--repair-fixture', action='store_true', help='Repair an existing static page with a reproducible mobile overflow')
     parser.add_argument('--report', type=Path, help='Save machine-readable model timing and verification evidence')
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix='modai-live-benchmark-'))
     # Reproducible facts, never a copy of private workspace data.
     baseline = None
-    if args.python_repair:
-        repair_fixture.prepare(root)
-        baseline = repair_fixture.check(root)
+    if args.scenario:
+        repair_fixture.prepare(root, args.scenario)
+        baseline = repair_fixture.check(root, args.scenario)
         if baseline != 'FAIL':
             raise RuntimeError(f'Expected a failing Python baseline, got {baseline}')
-        args.task = repair_fixture.TASK
+        args.task = repair_fixture.FIXTURES[args.scenario].task
     else:
         root.joinpath('PRODUCT.md').write_text('''# MODAI
 MODAI is a local terminal coding harness for Ollama and LM Studio. A persistent Code Virtuoso
@@ -74,7 +75,7 @@ performance guarantees or testimonials. Install: clone repository, ./setup.sh,
     try:
         with patch('orchestrator.RUNS', root / '.benchmark_run'):
             # The built-in repair scenario explicitly grants edits inside its temporary project.
-            agent.run_task(args.task, write_allowed=True if args.python_repair else None)
+            agent.run_task(args.task, write_allowed=True if args.scenario else None)
     except KeyboardInterrupt:
         print('Benchmark interrupted; reporting checkpoint instead of claiming completion.', flush=True)
     state = json.loads(next((root / '.benchmark_run').glob('*/state.json')).read_text())
@@ -84,8 +85,9 @@ performance guarantees or testimonials. Install: clone repository, ./setup.sh,
                       'changed_paths': state.get('changed_paths', []),
                       'verification': state.get('verification', {}),
                       'metrics': state.get('metrics', {})}
-    if args.python_repair:
-        report['python_repair'] = {'before': baseline, 'after': repair_fixture.check(root)}
+    if args.scenario:
+        report['scenario'] = args.scenario
+        report['python_repair'] = {'before': baseline, 'after': repair_fixture.check(root, args.scenario)}
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2), encoding='utf-8')
