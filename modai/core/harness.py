@@ -323,7 +323,7 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
 
     @staticmethod
     def _transient_model_error(exc: Exception) -> bool:
-        if getattr(exc, "status_code", None) in (502, 503, 504):
+        if getattr(exc, "retryable", False) or getattr(exc, "status_code", None) in (502, 503, 504):
             return True
         value = f"{type(exc).__name__}: {exc}".casefold()
         return any(
@@ -358,7 +358,7 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
             )
         return self._result(
             "needs_attention",
-            "The local model remained unavailable after automatic retries. "
+            "The local model request failed. "
             "All file changes and the session checkpoint were preserved; "
             "resume with `modai --resume` when the local model server is ready. " + detail,
             report,

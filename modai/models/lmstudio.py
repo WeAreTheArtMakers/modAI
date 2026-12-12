@@ -17,9 +17,10 @@ PREFIX = "lmstudio:"
 
 
 class LMStudioError(RuntimeError):
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(self, message: str, status_code: int | None = None, *, retryable: bool = False):
         super().__init__(message)
         self.status_code = status_code
+        self.retryable = retryable
 
 
 def _check(response: httpx.Response) -> None:
@@ -138,6 +139,8 @@ class LMStudioClient:
 
     @staticmethod
     def _completion_reason(reason) -> str:
+        if reason is None:
+            raise LMStudioError("LM Studio yanıt akışı tamamlanmadan kesildi.", retryable=True)
         if reason not in {"stop", "tool_calls", "length", "max_tokens", "function_call"}:
             raise LMStudioError("LM Studio yanıtı tamamlanamadı. Araç çağrısı işlenmedi.")
         return reason
@@ -166,7 +169,14 @@ class LMStudioClient:
                 if data == "[DONE]":
                     break
                 raw = json.loads(data)
-                if raw.get("error"):
+                error = raw.get("error")
+                if error:
+                    detail = error.get("message", "") if isinstance(error, dict) else error
+                    temporary = any(marker in str(detail).casefold() for marker in (
+                        "fetch failed", "connection reset", "server disconnected", "temporarily unavailable",
+                    ))
+                    if temporary:
+                        raise LMStudioError("LM Studio yerel model motoruyla bağlantıyı kaybetti.", retryable=True)
                     raise LMStudioError("LM Studio yanıt akışı hata ile kesildi.")
                 usage = raw.get("usage") or usage
                 for choice in raw.get("choices", []):

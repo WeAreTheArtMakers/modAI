@@ -114,3 +114,16 @@ def test_save_selection_preserves_existing_settings(monkeypatch, tmp_path):
     save_model_settings({"model": "lmstudio:alias"})
     settings = load_settings(path)
     assert (settings.model, settings.temperature) == ("lmstudio:alias", 0.6)
+
+
+@pytest.mark.parametrize(("detail", "retryable"), [
+    ("Engine protocol predict request failed: fetch failed", True),
+    ("Invalid tool schema", False),
+])
+def test_in_stream_engine_errors_preserve_retry_classification(detail, retryable):
+    from modai.core.harness import CodingHarness
+    event = json.dumps({"error": {"message": detail}})
+    client = client_for(lambda _: httpx.Response(200, text=f"data: {event}\n\n"))
+    with pytest.raises(LMStudioError) as caught:
+        list(client.chat(model="lmstudio:test", messages=[], options={}, stream=True))
+    assert CodingHarness._transient_model_error(caught.value) is retryable
