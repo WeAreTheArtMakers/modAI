@@ -3382,6 +3382,9 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({
                 'id': directory.name, 'status': state.get('status'), 'phase': state.get('phase'),
                 'workspace': state.get('workspace'), 'usage': state.get('usage'),
+                'model': state.get('model'), 'mode': state.get('mode', 'legacy'),
+                'changed_paths': state.get('changed_paths', []),
+                'verification': state.get('verification', state.get('artifact_status', {})),
                 'artifact_status': state.get('artifact_status'), 'efficiency': state.get('efficiency'),
                 'write_allowed': state.get('write_allowed'), 'write_permission_source': state.get('write_permission_source', 'unknown'),
                 'visual_review': state.get('visual_review'), 'blocking_issues': state.get('blocking_issues', []),

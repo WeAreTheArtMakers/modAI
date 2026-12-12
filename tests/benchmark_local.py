@@ -1,4 +1,4 @@
-"""Opt-in real Ollama benchmark; all writes stay in a new temporary workspace.
+"""Opt-in real local model benchmark; all writes stay in a new temporary workspace.
 
 Run: .venv/bin/python tests/benchmark_local.py --model MODEL
 This is separate from deterministic regression tests and uses no paid providers.
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import tempfile
 import time
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config import Settings
+from scripts import repair_fixture
 from orchestrator import Orchestrator
 
 
@@ -23,13 +25,23 @@ def main() -> None:
     parser.add_argument('--model', default='mod-agent:latest')
     parser.add_argument('--task', default='Create a modern responsive MODAI landing page in index.html with inline CSS. Read PRODUCT.md for actual product facts. No fabricated claims, pricing or testimonials. Include navigation to #features, a clear install CTA and three actual features. Keep it lightweight; implement and validate it.')
     parser.add_argument('--no-visual-review', action='store_true')
-    parser.add_argument('--repair-fixture', action='store_true', help='Repair an existing static page with a reproducible mobile overflow')
+    fixtures = parser.add_mutually_exclusive_group()
+    fixtures.add_argument('--python-repair', action='store_true', help='Repair and independently check a Python interval-merging bug')
+    fixtures.add_argument('--repair-fixture', action='store_true', help='Repair an existing static page with a reproducible mobile overflow')
     parser.add_argument('--report', type=Path, help='Save machine-readable model timing and verification evidence')
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix='modai-live-benchmark-'))
     # Reproducible facts, never a copy of private workspace data.
-    root.joinpath('PRODUCT.md').write_text('''# MODAI
-MODAI is a local terminal coding harness for Ollama. A persistent Code Virtuoso
+    baseline = None
+    if args.python_repair:
+        repair_fixture.prepare(root)
+        baseline = repair_fixture.check(root)
+        if baseline != 'FAIL':
+            raise RuntimeError(f'Expected a failing Python baseline, got {baseline}')
+        args.task = repair_fixture.TASK
+    else:
+        root.joinpath('PRODUCT.md').write_text('''# MODAI
+MODAI is a local terminal coding harness for Ollama and LM Studio. A persistent Code Virtuoso
 reads, edits, tests and repairs files in the selected workspace. Auto mode uses
 one coding session for simple tasks. Optional bounded read-only delegation helps
 independent research. Turkish and English UI, local tokens unlimited, optional
@@ -52,23 +64,27 @@ performance guarantees or testimonials. Install: clone repository, ./setup.sh,
         if kind not in {'activity_progress', 'score'}:
             print(f'{time.monotonic()-started:6.1f}s {kind}: {message}', flush=True)
 
-    agent = Orchestrator(Settings(workspace=str(root), model=args.model, language='en',
-                                  debate_rounds=0, repair_rounds=1, max_agents=12,
-                                  agent_retries=0, internet_enabled=False,
-                                  harness_mode='solo',
-                                  visual_review=not args.no_visual_review), event=event)
+    settings = Settings(workspace=str(root), model=args.model, language='en',
+                        debate_rounds=0, repair_rounds=1, max_agents=12,
+                        agent_retries=0, internet_enabled=False, harness_mode='solo',
+                        visual_review=not args.no_visual_review)
+    settings.host = os.environ.get('MOD_AGENT_HOST', settings.host)
+    settings.lmstudio_host = os.environ.get('MODAI_LMSTUDIO_HOST', settings.lmstudio_host)
+    agent = Orchestrator(settings, event=event)
     try:
-        with patch('orchestrator.RUNS', root / 'runs'):
+        with patch('orchestrator.RUNS', root / '.benchmark_run'):
             agent.run_task(args.task)
     except KeyboardInterrupt:
         print('Benchmark interrupted; reporting checkpoint instead of claiming completion.', flush=True)
-    state = json.loads(next((root / 'runs').glob('*/state.json')).read_text())
+    state = json.loads(next((root / '.benchmark_run').glob('*/state.json')).read_text())
     report = {'workspace': str(root), 'model': args.model, 'first_write_seconds': first_write,
                       'wall_seconds': round(time.monotonic()-started, 2),
                       'status': state['status'], 'usage': state['usage'],
                       'changed_paths': state.get('changed_paths', []),
                       'verification': state.get('verification', {}),
                       'metrics': state.get('metrics', {})}
+    if args.python_repair:
+        report['python_repair'] = {'before': baseline, 'after': repair_fixture.check(root)}
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2), encoding='utf-8')

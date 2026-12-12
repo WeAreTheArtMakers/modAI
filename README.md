@@ -1,4 +1,4 @@
-# MODAI — Local Coding & Agent Harness
+# MODAI Local · Yerel Ajan Orkestrasyonu
 
 ```text
 ███╗   ███╗ ██████╗ ██████╗  █████╗ ██╗
@@ -10,7 +10,7 @@
               LOCAL CODING & AGENT HARNESS
 ```
 
-**One prompt. One persistent coder. An orchestra only when the work earns it.**
+Terminalde proje klasörüne geçip `modai` yaz. **Model ve parametreler** menüsünden Ollama veya LM Studio modelini seç. Ajan dosyaları okuyabilir, kodu düzenleyebilir ve projenin testlerini çalıştırabilir. LM Studio ile ilk kurulum için `./setup.sh --lmstudio`, bağlantı ve araç çağrısını denemek için `modai --model 'lmstudio:MODEL_KİMLİĞİ' doctor` kullan. Model kimliklerini `modai --list-models` gösterir.
 
 MODAI turns a local Ollama or LM Studio model into a practical coding harness that inspects the real project, edits files atomically, runs deterministic quality gates, repairs current failures in the same session, and resumes from an append-only transcript. It is designed for Apple Silicon laptops, stays local by default, and keeps the older multi-agent orchestra behind an explicit compatibility mode.
 
@@ -68,6 +68,27 @@ Copy the full `lmstudio:…` identifier from the list. An instance can have a cu
 
 MODAI uses the local model catalog at `/api/v1/models` and chat at `/v1/chat/completions`. The default server is `http://127.0.0.1:1234`. To use a different loopback port, set `MODAI_LMSTUDIO_HOST` or `lmstudio_host` in config.json. For authenticated servers, set `LM_API_TOKEN` in the environment. Reasoning mode, load context and idle unloading are controlled by LM Studio. The coding harness caps its configured context at the reported size of a loaded instance. [LM Studio model catalog](https://lmstudio.ai/docs/developer/rest/list) · [Chat completions](https://lmstudio.ai/docs/developer/openai-compat/chat-completions)
 
+## Yerel modelleri aynı kodlama görevinde karşılaştırma
+
+Depo kökünde aşağıdaki komutu çalıştır. Model adlarını `modai --list-models` çıktısından al. Aynı komutta Ollama ve LM Studio kimlikleri kullanılabilir.
+
+```bash
+.venv/bin/python scripts/benchmark_models.py --python-repair \
+  --model 'lmstudio:MODEL_A' --model 'lmstudio:MODEL_B' --repeat 3
+```
+
+Her denemede ajan yeni bir klasörde aynı Python hatasını onarır. Başlangıçta birbirine yalnızca uçlarından değen aralıklar yanlışlıkla birleşir. Başarılı sayılmak için ajan oturumu tamamlanmalı, proje testleri geçmeli, özgün test dosyası korunmalı ve düzeltilen kod çalışma klasörünün dışındaki ek örneklerde doğru sonucu üretmelidir. İnternet ve bulut bu denemelerde kapalıdır.
+
+Terminalde yolu gösterilen `summary.json` her model için başarı sayısını, toplam denemeyi ve başarılı denemelerin medyan süresini, ilk dosya değişikliğine kadar geçen süreyi ve yerel token kullanımını içerir. Modelleri seçerken önce kaç denemenin geçtiğine bak. Tek başarılı koşudan genel bir hız sıralaması çıkarmak için yeterli veri elde edilmez.
+
+### Geliştirme önerileri
+
+| Öneri | Nasıl değerlendirilecek? |
+| --- | --- |
+| Kıyaslamaya çok dosyalı bir değişiklik ve geriye uyumluluk görevi eklemek | Aynı modelin üç farklı görevde kaç kez doğru değişikliği yaptığı ölçülür. |
+| Model seçme menüsünde donanıma ve görev türüne göre ölçülen sonuçları göstermek | Kullanıcı başarı sayısını, örnek sayısını ve süreyi birlikte görerek seçim yapabilir. |
+| Başarısız testten sonra onarım turuna yalnızca ilgili dosya ve hata çıktısını taşımak | Aynı hata kümesinde onarım başarısı, tur sayısı ve token tüketimi karşılaştırılır. |
+
 ## The default working loop
 
 ```text
@@ -123,7 +144,7 @@ modai --list-runs
 modai --session RUN_ID
 modai --resume RUN_ID
 modai --compact RUN_ID
-modai --inspect-run RUN_ID
+modai --inspect-run RUN_ID    # model, changed paths, usage and latest verification checks
 ```
 
 Inside the command screen:
@@ -376,6 +397,6 @@ Useful measurements are wall-clock time, model calls before first mutation, tota
 
 The persistent loop and session boundaries were designed after studying the MIT-licensed [`earendil-works/pi`](https://github.com/earendil-works/pi) agent and coding-agent packages. MODAI is an independent Python/Ollama implementation, not a port. It adopts the architectural lessons—stable loop, safe steering boundaries, complete tool pairs, append-only sessions, bounded outputs—and preserves MODAI’s local-first, bilingual, terminal-native product identity.
 
-## License
+## Credits
 
-See [LICENSE](LICENSE). Built by [We Are The Art Makers](https://wearetheartmakers.com).
+Built by We Are The Art Makers. [Project website](https://wearetheartmakers.com) · [Third-party notices](THIRD_PARTY_NOTICES.md)
