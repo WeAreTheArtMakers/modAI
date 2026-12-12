@@ -135,6 +135,90 @@ git apply --check "$PATCH"
 git apply "$PATCH"
 ```
 
+### Küçük modellerle uzun proje geçmişi ve değişiklik denetimi
+
+#### Düşük bellekle ilk onarım
+
+Temiz ve güvendiğin bir Git projesinde, önce ilgili dosyaları belirle. Örneğin sepet toplamı yanlış hesaplanıyorsa aşağıdaki komutlarla hangi modüllerin etkilenebileceğini, hangi testlerin bulunduğunu ve model seçimi için yeterli geçmiş olup olmadığını incele.
+
+```bash
+modai --simulate billing.py
+modai --plan "Fix billing.py and receipt.py"
+modai --explain-model "Fix billing.py"
+```
+
+`--simulate` yerel Python, JS ve TS içe aktarımlarını ters yönde izler. Doğrudan bağımlılar, dolaylı bağımlılar, ilgili olabilecek testler ve bulunamayan dosyalar ayrı gösterilir. Dinamik yüklemeleri, çalışma zamanı etkilerini ve tüm derleyici takma adlarını tespit edemez. `limited` tarama sınırına ulaşıldığını veya bazı dosyaların atlandığını belirtir. Tarama kaynak kodunu çalıştırmaz.
+
+`--auto-model` aynı görev türünde ve dilde yeterli doğrulama geçmişi varsa önce ilgili dosyayı, sonra aynı alt dizini, ardından proje geçmişini dikkate alır. Her model için en az iki uygun dosya veya dizin gözlemi gerekir. Son 12 uygun sonuç kullanılır. `--explain-model` çıktısındaki `project_scope` kanıtın kaynağını, `project_results` başarı ve deneme sayısını gösterir. Bu seçim model ağırlıklarını değiştirmez. Elle belirtilen model önceliklidir.
+
+```bash
+modai --mode solo --model lmstudio:google/gemma-4-e2b \
+  --low-memory --dynamic-context --num-ctx 4096 --model-timeout 720 \
+  --allow-write --isolate --protect-tests --decompose \
+  --acceptance billing.py:total --oracle sum \
+  "billing.py içindeki total fonksiyonunu düzelt. İndirim dahil tüm kalemleri topla."
+```
+
+- **Dinamik bağlam.** `--dynamic-context` kısa salt okunur görevlerde 2.048, tek dosya onarımlarında 4.096, çok dosyalı veya yoğun görevlerde koşullar elverirse 8.192 token hedefler. Açık modelin bağlamı, kullanıcı sınırı ve bellek baskısı bu hedefi düşürebilir. 4.096 üst sınırıyla 8.192 seçilmez. Seçim görev veya devam girişiminde yenilenir. Araç çıktısı ve yanıt bütçesi her turda ayarlanır. MODAI, LM Studio'da zaten açık olan modeli farklı bir bellek boyutuyla yeniden yüklemez.
+- **Hata küçültme.** Yerel kuralı olan başarısız bir kabul örneğinde listeden parçalar çıkarılır ve sayılar küçültülür. En fazla beş turda 80 aday denenir. Küçük örnek ayrı süreçte yeniden başarısız olursa girdi, beklenen sonuç, gerçek sonuç ve gözlenen son kaynak satırı kaydedilir. Bu satır hatanın kesin nedeni olmayabilir. En küçük olası örneğin bulunması garanti edilmez. Özgün kabul testleri korunur. Bu özellik proje fonksiyonunu ek kez çalıştırır. Yan etkisiz fonksiyonlarda kullan.
+- **Kanıta dayalı plan.** `--decompose` ve `--low-memory` dosya hedefleri için değişiklik öncesi etki tahmini ve kontrol ölçütleri ekler. `modai --inspect-run RUN_ID` çıktısında `impact_preview`, `context_budget`, `reduced_failure` ve `work_plan` alanlarını incele. Doğrudan dosyaya bağlı kabul testi varsa ilgili adımın `evidence.status` alanı sonucu gösterir. Genel testlerin geçmesi her alt hedefin kanıtlandığı anlamına gelmez. `unconfirmed` kalan hedefleri yama üzerinde kontrol et.
+
+#### Çelişkili proje kararları
+
+```bash
+modai --remember-module billing.py "timeout=15"
+modai --remember-module billing.py "timeout=30"
+modai --distill
+modai --review-conflicts --model lmstudio:google/gemma-4-e2b --model-timeout 720
+```
+
+İnceleme ajanı en fazla altı açık çelişki için araç kullanmadan açıklama soruları üretir. Belleğe otomatik karar yazmaz. Örneğin 30 saniye geçerli değerse aşağıdaki sürümlü kararı kaydet.
+
+```bash
+modai --decision billing-timeout "timeout=30" --affects billing.py
+modai --distill
+```
+
+Aynı kapsam ve alanda tek bir güncel karar değeriyle uyuşan çelişki `resolved` altında görünür. Eşleşmeyen notlar `conflicts` içinde kalır. Özgün kayıtlar silinmez. Geçmişten getirilen doğrulanmış kısa alıntılarda `billing@2 timeout=30` veya `billing revision 2 timeout 30` gibi açık kayıtlar bulunursa aynı anahtar ve alanın en yüksek sürümü seçilir. Aynı sürümde farklı değerler varsa ikisi de otomatik ipuçlarından çıkarılır. Bu kural arama sonuçlarıyla sınırlıdır. Kalıcı proje kararları için `--decision` kullan. `--recall` ham geçmişi de gösterir.
+
+#### 1M token bellek dayanıklılık testi
+
+MODAI kaynak dizininde çalıştır. Token sayımında isteğe bağlı `tokenizers` paketi ve yerel modelin `tokenizer.json` dosyası kullanılır. Yol, indirilen MLX varyantına göre değişebilir.
+
+```bash
+.venv/bin/python -m pip install 'tokenizers>=0.22,<0.24'
+TOK="$HOME/.lmstudio/models/lmstudio-community/gemma-4-E2B-it-MLX-8bit/tokenizer.json"
+.venv/bin/python scripts/benchmark_million.py --tokenizer "$TOK" --report /tmp/modai-raw.json
+.venv/bin/python scripts/benchmark_million.py --tokenizer "$TOK" --resolved --report /tmp/modai-current.json
+```
+
+Deney geçici SQLite arşivinde 300 sentetik oturum oluşturur. Her modül için doğrulanmış iki sürüm ve doğrulanmamış bir taslak bulunur. Mesajlar özel başlangıç ve bitiş tokenları hariç tek tek sayılır. Arşiv yeniden açıldıktan sonra 100 sorgu çalıştırılır. Modele yalnızca ilgili kısa kayıtlar verilir. İlk komut iki sürümü de sunar. İkinci komut doğrulanmış sürümleri önceden ayıklar.
+
+12 Aralık 2026 tarihli Gemma 4 E2B denemesinde 1.000.108 tokenlık arşivden 100 güncel kayıt bulundu. Sonuçlara doğrulanmamış taslak girmedi. Ham sonuçlarla model 55/100, sürüm ayıklamasıyla 100/100 doğru timeout değeri verdi. Bu ölçüm açık sürüm numaralı kayıtlar içindir. Modelin tek çağrıda bir milyon token okuyabildiğini veya serbest metindeki tüm kararları hatırlayacağını göstermez.
+
+#### İki dosyalı depo onarım laboratuvarı
+
+```bash
+.venv/bin/python scripts/benchmark_repo.py --tasks 10 --report /tmp/modai-repairs.json
+.venv/bin/python scripts/benchmark_repo.py --tasks 100 --retry --report /tmp/modai-repairs.json
+```
+
+Laboratuvar son Git sürümünden gerçek MODAI modüllerini geçici klasöre alır. Dört üretim dosyasında tanımlanan 20 kontrollü hata, 100 farklı iki dosyalı kombinasyon oluşturur. Önce hatasız kod ve her bozuk çift sınanır. Gemma verilen test ve kod satırına göre sınırlı bir sözlükten yeni değer seçer. İzin verilen değerler yerine konur ve 20 kontrol yeniden çalıştırılır. Modelin serbest metni çalıştırılmaz. Başarı için tüm kontroller geçmelidir.
+
+`--retry` başarısız konumlardaki eski değeri gizler ve benzersiz her konum için bir kez daha öneri ister. Aynı konumun önerisi farklı çiftlerde yeniden kullanılır. İlk sonuçlar `results`, yeniden sınananlar `retested` altında tutulur. Bunlar birbirinden bağımsız 100 gerçek kullanıcı hatası değildir. Aynı raporla aynı Git sürümünde devam edebilirsin. Gerekirse güvendiğin sürümün tam SHA değerini `--revision` ile belirt. Yarım kalan yanıtlar için `--batch 2` kullan.
+
+Ajanın dosyaları kendisi okuyup yama üretmesini sınamak için ayrı bir örnek Git projesi oluştur. Hedef klasör yeni olmalı.
+
+```bash
+LAB="$(mktemp -d)/task"
+.venv/bin/python scripts/benchmark_repo.py --fixture "$LAB"
+cd "$LAB"
+modai --low-memory --dynamic-context --mode solo --num-ctx 4096 \
+  --model lmstudio:google/gemma-4-e2b --model-timeout 720 --model-max-output 512 \
+  --allow-write --isolate --protect-tests \
+  "Fix modai/core/budget.py and modai/core/reliability.py. The repair phase must target 1024 tokens. Each successful observation should add 10 points. Edit only the two constants, then verify. Do not change tests."
+```
+
 ### Küçük modellerle hatayı kanıtlama ve kesilen işleri sürdürme
 
 Örnek senaryoda `billing.py` içindeki `total(items)` iki kalemi doğru topluyor. Üçüncü kalem bir indirim olduğunda onu atlıyor. Var olan testler yalnızca iki kalem gönderdiği için hata gözden kaçıyor.

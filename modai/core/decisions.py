@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from modai.core.conflicts import adjudicate
 from modai.core.graph import project_graph
 from modai.core.work_plan import FILE
 from modai.security import redact, sensitive_path
@@ -137,13 +138,19 @@ def distill(book):
         rules = Decisions.current(db)
         versions = db.execute("SELECT count(*) FROM revisions").fetchone()[0]
     duplicates = count - len(unique)
-    conflicts = []
+    conflicts, resolved = [], []
     for (scope, field), assignments in values.items():
         if len(assignments) > 1:
-            conflicts.append({"scope": scope, "field": field, "values": list(assignments)[:6]})
+            row = {"scope": scope, "field": field, "values": list(assignments)[:6]}
+            resolution = adjudicate(row, rules.values()) if len(assignments) <= 6 else None
+            if resolution:
+                resolved.append(resolution)
+                unique[scope, field, "resolved"] = (scope, f"{field}={resolution['selected']}")
+            else:
+                conflicts.append(row)
             for group in assignments.values():
                 for key in group:
                     unique.pop(key, None)
-    return dict(notes=list(unique.values()), conflicts=conflicts, duplicates=duplicates,
+    return dict(notes=list(unique.values()), conflicts=conflicts, resolved=resolved, duplicates=duplicates,
         current=list(rules.values()), superseded=versions-len(rules),
         remedies=[{"failure": f, "repair": r, "observations": n} for f, r, n in repeated])

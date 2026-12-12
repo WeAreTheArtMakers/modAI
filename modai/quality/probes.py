@@ -122,7 +122,7 @@ def challenge(runtime, contract, root, profile, usage):
 # Only the project's own module runs in this subprocess. Inputs are JSON.
 RUNNER = """
 import contextlib, importlib.util, json, os, sys, tempfile
-root, name, symbol = sys.argv[1:]
+root, name, symbol, trace = sys.argv[1:]
 # -B alone still reads bytecode cached before a same-size edit.
 cache = tempfile.TemporaryDirectory()
 sys.pycache_prefix = cache.name
@@ -135,17 +135,26 @@ out = []
 with open(os.devnull, 'w') as sink, contextlib.redirect_stdout(sink):
     spec.loader.exec_module(module)
     fn = getattr(module, symbol)
+    line = None
+    if trace == "1":
+        def observe(frame, event, arg):
+            global line
+            if frame.f_code.co_filename == name and event == "line":
+                line = frame.f_lineno
+            return observe
+        sys.settrace(observe)
     for case in cases:
         try:
             value = fn(*case['args'])
             out.append(json.dumps(value, allow_nan=False)[:24001])
         except Exception as e:
             out.append(type(e).__name__)
-print(json.dumps(out))
+    sys.settrace(None)
+print(json.dumps([out, line]))
 """
 
 
-def run_cases(root, contract, profile, trusted):
+def run_cases(root, contract, profile, trusted, *, trace=False, timeout=12):
     if not trusted:
         return CheckResult("acceptance", "FAIL", ["Project command permission required"])
     path, symbol = validate_target(root, contract["target"], profile)
@@ -155,12 +164,14 @@ def run_cases(root, contract, profile, trusted):
     try:
         if contract["discover"] or not cases:
             raise ValueError("Unfinished test generation")
-        proc = subprocess.run([sys.executable, "-I", "-B", "-c", RUNNER, str(root), str(path), symbol],
+        proc = subprocess.run([sys.executable, "-I", "-B", "-c", RUNNER, str(root), str(path), symbol, str(int(trace))],
                               cwd=root, text=True, input=json.dumps(cases), stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=12)
+                              stderr=subprocess.DEVNULL, timeout=timeout)
         if proc.returncode:
             raise ValueError("Could not import target module or function")
-        out = json.loads(proc.stdout)
+        out, line = json.loads(proc.stdout)
+        if trace and type(line) is int:
+            details["line"] = line
         if not isinstance(out, list) or len(out) != len(cases):
             raise ValueError("Incomplete acceptance results")
         for case, actual in zip(cases, out):
@@ -169,6 +180,6 @@ def run_cases(root, contract, profile, trusted):
         ranked = sorted(details["failures"], key=lambda c: c["source"] != "agent")
         errors = [f"{symbol}({', '.join(map(repr, c['args']))}) expected {c['expected']!r}, got {c['actual']}"[:360]
                   for c in ranked[:5]]
-    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+    except (ValueError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
         errors = ["Acceptance timeout" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)[:200]]
     return CheckResult("acceptance", "FAIL" if errors else "PASS", errors, details)

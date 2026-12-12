@@ -123,6 +123,14 @@ class VerificationPhase:
         if self.probes:
             from modai.quality.probes import run_cases
             check = run_cases(self.workspace, self.probes, self.privacy_profile, self.allow_project_commands)
+            if check.details.get("failures") and not getattr(self, "_reduced_once", False):
+                from modai.quality.shrink import reduce_failure
+                self._reduced_once = True
+                reduced = reduce_failure(self.workspace, self.probes, check, self.privacy_profile,
+                                         self.allow_project_commands)
+                if reduced:
+                    check.details["reduced_failure"] = reduced
+                    check.errors.insert(0, "Reproduced separately: " + reduced["error"])
             report.checks.append(check)
             if check.verdict == "FAIL":
                 report.verdict = "FAIL"

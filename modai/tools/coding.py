@@ -172,7 +172,9 @@ class CodingTools:
         target = self._path(path)
         before = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
         if before == content:
-            return {"path": path, "changed": False, "reason": "content is unchanged"}
+            return {"path": path, "changed": False, "reason": "content is unchanged",
+                    "hint": "The edit repeats existing code. Derive a different replacement from the failing "
+                            "test or expected behavior before trying again."}
         self._atomic_write(target, content.encode("utf-8"))
         self.mutated_paths.add(self._relative(target))
         return {"path": self._relative(target), "changed": True,
@@ -252,7 +254,9 @@ class CodingTools:
         for start, end, replacement in reversed(ordered):
             updated = updated[:start] + replacement + updated[end:]
         if updated == normalized:
-            return {"path": path, "changed": False, "reason": "content is unchanged"}
+            return {"path": path, "changed": False, "reason": "content is unchanged",
+                    "hint": "The edit repeats existing code. Derive a different replacement from the failing "
+                            "test or expected behavior before trying again."}
         serialized = updated.replace("\n", newline).encode("utf-8")
         if bom:
             serialized = b"\xef\xbb\xbf" + serialized

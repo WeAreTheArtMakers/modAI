@@ -62,6 +62,13 @@ def work_plan(task: str, workspace: Path, write: bool, profile="guarded"):
             items.append({"kind": "implement", "title": "Make the smallest change satisfying the objective",
                           "status": "pending"})
     items.append({"kind": "verify", "title": "Verify the complete objective and repair failures", "status": "pending"})
+    for item in items:
+        item["criterion"] = {
+            "inspect": "Observe project files or checks",
+            "implement": "Confirm a nonempty new file" if item.get("required_new") else "Verify affected behavior",
+            "objective": "Provide a targeted test or review manually",
+            "verify": "Pass the applicable verification gates",
+        }[item["kind"]]
     return items
 
 
@@ -98,6 +105,7 @@ def focus(plan):
     remaining.extend(s["title"] for s in plan if s["kind"] == "objective" and s != current)
     return (f"Work item {plan.index(current)+1}/{len(plan)}. {current.get('target', '')} {current['title']}. "
             f"Outstanding candidates: {', '.join(remaining)[:300]}. "
+            f"Check: {current.get('criterion', 'verify objective')}. "
             "Follow the full user objective. Skip unnecessary edits. Verify all changes together.")
 
 
@@ -107,3 +115,25 @@ def missing_targets(plan, changed, workspace=None):
     return [s["target"] for s in plan if s.get("required_new") and
             (s["target"] not in changed or (workspace is not None and
              (not (workspace / s["target"]).is_file() or not (workspace / s["target"]).stat().st_size)))]
+
+
+def evidence(plan, changed, report, impact=None):
+    """Keep observed modifications separate from demonstrated behavior."""
+    if not plan:
+        return
+    checks = report.get("checks", [])
+    passed = [c["name"] for c in checks if c.get("verdict") == "PASS"]
+    for step in plan[1:-1]:
+        target = step.get("target")
+        if not target:
+            step["evidence"] = {"status": "unconfirmed"}
+            continue
+        related = [c for c in checks if c["name"] == "acceptance" and
+                   (c.get("details") or {}).get("target", "").rpartition(":")[0] == target]
+        status = "unconfirmed"
+        if related:
+            status = "passed" if all(c["verdict"] == "PASS" for c in related) else "failed"
+        step["evidence"] = dict(status=status, changed=target in changed,
+                                checks=[c["name"] for c in related])
+    plan[-1]["evidence"] = dict(status=report.get("verdict", "unconfirmed"), passed=passed,
+                                 suggested_tests=(impact or {}).get("tests", [])[:12])

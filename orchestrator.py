@@ -44,7 +44,7 @@ from modai.core.context import ContextManager
 from modai.core.session import SessionStore
 from modai.models.lmstudio import LMStudioClient, PREFIX as LM_PREFIX
 from modai.models.scores import score_lines, ranked_models, task_category
-from modai.core.project_history import TESTS, decisions, outcomes, performance, project_memory
+from modai.core.project_history import TESTS, decisions, performance, project_memory
 from modai.core.graph import project_graph
 from modai.core.long_memory import LongMemory
 from modai.core.continuity import Continuity
@@ -53,12 +53,15 @@ from modai.core.reliability import report as reliability_report
 from modai.orchestration.task_queue import TaskQueue
 from modai.core.decisions import Decisions, distill
 from modai.orchestration.alternatives import compare
-from modai.core.budget import load_context
+from modai.core.budget import load_context, task_context
+from modai.core.conflicts import review as review_conflicts
+from modai.core.impact import simulate
+from modai.quality.shrink import reduce_failure
 from modai.quality.probes import ORACLES, compile_contract, challenge, run_cases
 from modai.quality.independent import snapshot as test_snapshot, finish_review
-from modai.core.work_plan import task_language, advance, work_plan
+from modai.core.work_plan import FILE, task_language, advance, work_plan, evidence as plan_evidence
 from modai.models.semantic import semantic_search
-from modai.models.capabilities import capabilities
+from modai.models.capabilities import capabilities, project_choices
 from modai.orchestration.durable import continuation, export_patch, isolated_copy
 from modai.ui.live import observe
 from modai.models.residency import ModelSlot
@@ -400,6 +403,7 @@ class Orchestrator:
         self.independent = False
         self.protect_tests = False
         self.adaptive = False
+        self.dynamic_context = False
         self.candidate = None
         self.comparison_deadline = None
         self.isolate = False
@@ -1324,6 +1328,10 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
             checks = " · ".join(f"{item['name']} {item['verdict']}" for item in data.get("checks", []))
             self.event("ok" if verdict == "PASS" else "warn", f"GATES {checks}")
             state["verification"] = data
+            plan_evidence(state.get("work_plan"), state.get("changed_paths", []), data, state.get("impact_preview"))
+            for check in data.get("checks", []):
+                if check["name"] == "acceptance" and check.get("details", {}).get("reduced_failure"):
+                    state["reduced_failure"] = check["details"]["reduced_failure"]
             advance(state.get("work_plan"), state.get("changed_paths", []), verdict=verdict)
             failures = [c for c in data.get("checks", []) if c.get("name") in TESTS and c.get("verdict") == "FAIL"]
             if state.get("long_memory") and failures:
@@ -1348,6 +1356,7 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
         elif event.kind == 'skill_error':
             self.event('error', f"SKILL {data.get('name')}: {data.get('error')}")
         elif event.kind == 'context_usage':
+            state["peak_context"] = max(state.get("peak_context", 0), data["total"])
             self.event('detail', f"CTX {data['total']:,}/{data['limit']:,} · SKILLS {data['skills']:,} · TOOLS {data['tools']:,} · CHAT {data['chat']:,}")
         elif event.kind == 'visual_review_started':
             self.event('activity_start', self.t('Yerel görsel kalite incelemesi', 'Local visual quality review'))
@@ -1444,13 +1453,13 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
         self.event("ok", self.t("Kalıcı kod oturumu sürdürülüyor", "Resuming persistent coding session") + f": {run_dir.name}")
         return self._execute_harness(run_dir, state, resume=True)
 
-    def _model_plan(self, task: str, allowed: bool) -> dict:
+    def _model_plan(self, task: str, allowed: bool, *, quiet=False) -> dict:
         category = task_category(task)
         language = task_language(task)
         review = self.settings.review_model.strip() if allowed else ""
         fallback = self.settings.fallback_model.strip()
         primary = self.settings.model
-        evidence = {}
+        evidence, model_scope = {}, {}
         if self.settings.dynamic_load and not self.settings.auto_model and not primary.startswith(LM_PREFIX):
             raise ValueError("Select an LM Studio model for dynamic loading, e.g. --model lmstudio:google/gemma-4-e2b")
         if self.settings.auto_model or review or fallback:
@@ -1466,13 +1475,14 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
                 if candidate and candidate not in available:
                     raise ValueError(f"Unknown local model {candidate}. See modai --list-models")
             if self.settings.auto_model:
-                evidence = outcomes(get_workspace(), RUNS, category, language)
+                evidence, model_scope = project_choices(get_workspace(), RUNS, category, language, FILE.findall(task))
                 ranked = ranked_models([m for m in available if m not in (review, fallback)], category, evidence)
                 if ranked:
                     primary = ranked[0]
                     if not fallback and len(ranked) > 1:
                         fallback = ranked[1]
-                self.event("score", f"AUTO · {category} · {primary}" +
+                if not quiet:
+                    self.event("score", f"AUTO · {category} · {primary}" +
                            ("" if ranked else self.t(" · uygun ölçüm yok", " · no matching score")))
         if self.settings.dynamic_load and not primary.startswith(LM_PREFIX):
             raise ValueError("No matching LM Studio benchmark. Select an installed model with --model lmstudio:MODEL")
@@ -1482,6 +1492,7 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
             raise ValueError("Fallback model must differ from the primary model")
         return {"primary": primary, "fallback": fallback, "review": review,
                 "category": category, "language": language, "switched": False,
+                "project_scope": model_scope,
                 "project_results": {m: [sum(rows), len(rows)] for m, rows in evidence.items()}}
 
     def _execute_harness(self, run_dir: Path, state: dict[str, Any], resume: bool) -> str:
@@ -1490,7 +1501,7 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
         source = get_workspace()
         if self.isolate and resume and not state.get("isolated"):
             raise ValueError("Isolation needs a fresh run. Cannot move an existing session into a Git copy.")
-        for attr in ("independent", "protect_tests", "adaptive"):
+        for attr in ("independent", "protect_tests", "adaptive", "dynamic_context"):
             if getattr(self, attr):
                 state[attr] = True
         if self.autonomous:
@@ -1500,6 +1511,13 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
             state["cycles_left"] = 0
         if self.decompose and not state.get("work_plan"):
             state["work_plan"] = work_plan(state["task"], source, state.get("write_allowed"), self.settings.privacy_profile)
+        if state.get("work_plan") and "impact_preview" not in state:
+            targets = [s["target"] for s in state["work_plan"] if s.get("target")]
+            if targets:
+                try:
+                    state["impact_preview"] = simulate(source, targets, self.settings.privacy_profile)
+                except ValueError as exc:
+                    self.event("warn", str(exc))
         if self.semantic:
             state["semantic"] = True
         if self.low_memory:
@@ -1617,8 +1635,9 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
     def _execute_attempt(self, run_dir: Path, state: dict[str, Any], resume: bool, slot: ModelSlot | None = None) -> str:
         network_enabled = self.settings.internet_enabled and not state.get("offline")
         orchestra = state.get("mode") == "orchestra"
-        adaptive = state.get("adaptive") or state.get("low_memory")
+        adaptive = state.get("adaptive") or state.get("low_memory") or state.get("dynamic_context")
         snapshot = self.resource_probe() if orchestra or adaptive else None
+        loaded_context = None
         context_size = min(self.settings.context_size, state.get("context_cap", self.settings.context_size))
         if isinstance(self.client, LMStudioClient):
             try:
@@ -1644,6 +1663,13 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
                 self.event("warn", warning)
         if adaptive:
             context_size = load_context(context_size, snapshot)
+        if state.get("dynamic_context"):
+            context_size = task_context(context_size, snapshot, write=state.get("write_allowed", False),
+                                        files=len(set(FILE.findall(state["task"]))), task_chars=len(state["task"]),
+                                        previous=state.get("peak_context", 0), review=orchestra or state.get("independent"))
+            state["context_budget"] = dict(selected=context_size, loaded=loaded_context,
+                                           free_percent=snapshot.free_percent)
+            self.event("score", f"CONTEXT · {context_size} · loaded {loaded_context or 'auto'}")
         local_runtime = self._harness_runtime(context_size)
         if state.get("low_memory"):
             local_runtime.options["num_predict"] = min(2048, self.settings.model_max_output_tokens)
@@ -1743,6 +1769,11 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
                         harness.project_memory = "\n".join(hints)[:1050] + "\n" + harness.project_memory[:740]
             except (ValueError, OSError, sqlite3.Error) as exc:
                 self.event("warn", str(exc))
+        if state.get("impact_preview"):
+            impact = state["impact_preview"]
+            harness.project_memory = ("Static impact estimate · " + json.dumps(
+                {"tests": impact["tests"][:4], "dependents": impact["direct"][:3]})[:360]
+                + "\n" + harness.project_memory)
         if state.get("strategy"):
             harness.project_memory = "Suggested approach: " + state["strategy"] + "\n" + harness.project_memory
         harness.coding_tools.mutated_paths.update(state.get("changed_paths", []))
@@ -1768,6 +1799,12 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
                 state["phase"] = "execute"
                 state["initial_acceptance"] = {"verdict": initial.verdict, "errors": initial.errors,
                                                "details": initial.details}
+                if initial.details.get("failures") and harness.probes.get("oracle"):
+                    reduced = reduce_failure(get_workspace(), harness.probes, initial, self.settings.privacy_profile,
+                                             harness.allow_project_commands)
+                    if reduced:
+                        state["reduced_failure"] = reduced
+                        self.event("score", "REPRO · " + reduced["error"][:200])
                 if initial.details.get("failures") and harness.coding_tools.experience:
                     state.update(failed_suites=["acceptance"], last_failure=redact(
                         "acceptance " + " ".join(initial.errors))[:320], repair_examples={})
@@ -1776,7 +1813,11 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
                 self._save_state(run_dir, state)
                 self.event("score", f"ACCEPTANCE · {initial.verdict} · {len(harness.probes['cases'])}")
             if harness.probes:
+                harness._reduced_once = bool(state.get("reduced_failure"))
                 examples = state["initial_acceptance"]["errors"][:2]
+                if state.get("reduced_failure"):
+                    small = state["reduced_failure"]
+                    examples.insert(0, f"{small['error']} · observed line {small['line']} {small['excerpt']}")
                 harness.project_memory = ("Acceptance target " + harness.probes["target"] + " · " +
                     str(harness.probes["oracle"] or "explicit examples") + " · initial failures " +
                     str(examples)[:380] + "\n" + harness.project_memory)
@@ -1833,8 +1874,11 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
                       "verification": result.verification, "final": result.final,
                       "turns": result.turns, "metrics": result.metrics,
                       "updated_at": datetime.now().isoformat(timespec="seconds")})
+        if state.get("dynamic_context") and result.status == "paused" and "Context budget exhausted" in result.final:
+            state["peak_context"] = max(state.get("peak_context", 0), context_size)
         if result.status == "completed":
             advance(state.get("work_plan"), result.changed_paths, verdict=result.verification.get("verdict"))
+        plan_evidence(state.get("work_plan"), result.changed_paths, result.verification, state.get("impact_preview"))
         self._save_state(run_dir, state)
         if harness.archive:
             try:
@@ -3765,6 +3809,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--acceptance", metavar="FILE.py:FUNCTION", help="Görevden sabit Python kabul örnekleri çıkar")
     parser.add_argument("--oracle", choices=sorted(ORACLES), help="Beklenen çıktıyı hesaplayan yerel kural")
     parser.add_argument("--counterexamples", action="store_true", help="Yerel ajanla ek sınır girdileri üret")
+    parser.add_argument("--simulate", nargs="+", metavar="FILE", help="Değişiklik öncesi bağımlılık ve test etkisi")
+    parser.add_argument("--review-conflicts", action="store_true", help="Çelişkili notları yerel modelle incele")
+    parser.add_argument("--dynamic-context", action="store_true", help="Görev için 2K, 4K veya 8K bağlam seç")
     parser.add_argument("--distill", action="store_true", help="Bellekteki tekrarları, çelişkileri ve güncel kararları göster")
     parser.add_argument("--alternatives", type=int, choices=(2, 3), help="Sırayla izole çözümler üret, yamaları yeniden test et")
     parser.add_argument("--decision", nargs=2, metavar=("KEY", "TEXT"), help="Sürümlü proje kararı kaydet")
@@ -3791,6 +3838,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dynamic-load", action="store_true", help="LM Studio modellerini tek tek yükle ve boşalt")
     parser.add_argument("--low-memory", action="store_true", help="Tek LM Studio yuvası, en fazla 8192 bağlam, çevrimdışı")
     parser.add_argument("--auto-rollback", action="store_true", help="Doğrulama başarısızlığında son kontrol noktasına dön")
+    parser.add_argument("--explain-model", action="store_true", help="Model seçim kanıtını görev çalıştırmadan göster")
     parser.add_argument("--auto-model", action="store_true", help="Görev türüne göre ölçülmüş yerel modeli seç")
     parser.add_argument("--fallback-model", help="Tekrarlanan hatalarda ikinci yerel kodlayıcı")
     parser.add_argument("--review-model", help="Orkestrada bağımsız yerel inceleme modeli")
@@ -3883,6 +3931,8 @@ def main(argv: list[str] | None = None) -> int:
             settings.internet_enabled = settings.cloud_enabled = False
         if args.long_memory or args.low_memory or args.semantic or args.autonomous or args.independent_review:
             settings.long_memory = True
+        if args.dynamic_context:
+            args.adaptive_resources = True
         if args.dynamic_load or args.low_memory:
             settings.dynamic_load = True
         if args.auto_rollback:
@@ -3961,6 +4011,7 @@ def main(argv: list[str] | None = None) -> int:
         orchestrator.independent = args.independent_review
         orchestrator.protect_tests = args.protect_tests
         orchestrator.adaptive = args.adaptive_resources
+        orchestrator.dynamic_context = args.dynamic_context
         orchestrator.isolate = args.isolate
         orchestrator.autonomous = args.cycles if args.autonomous else 0
         orchestrator.decompose = args.decompose or args.autonomous
@@ -4003,10 +4054,29 @@ def main(argv: list[str] | None = None) -> int:
         elif args.code_map is not None:
             print(json.dumps(code_map(get_workspace(), args.code_map, settings.privacy_profile,
                                       settings if args.semantic else None, ui.event), ensure_ascii=False, indent=2))
-        elif args.distill:
-            archive = LongMemory(get_workspace(), settings.privacy_profile)
-            print(json.dumps(distill(Continuity(archive, get_workspace(), settings.privacy_profile)),
+        elif args.explain_model:
+            if not args.task:
+                raise ValueError("Provide a task with --explain-model")
+            orchestrator.settings.auto_model = not args.model
+            print(json.dumps(orchestrator._model_plan(" ".join(args.task), not args.read_only, quiet=True),
                              ensure_ascii=False, indent=2))
+        elif args.simulate:
+            print(json.dumps(simulate(get_workspace(), args.simulate, settings.privacy_profile),
+                             ensure_ascii=False, indent=2))
+        elif args.distill or args.review_conflicts:
+            archive = LongMemory(get_workspace(), settings.privacy_profile)
+            summary = distill(Continuity(archive, get_workspace(), settings.privacy_profile))
+            if args.review_conflicts and summary["conflicts"]:
+                if not isinstance(orchestrator.client, LMStudioClient):
+                    raise ValueError("Use --model lmstudio:MODEL to review conflicts locally")
+                slot = ModelSlot(settings.lmstudio_host, settings.model_timeout_seconds, ui.event)
+                try:
+                    runtime = LocalInferenceScheduler(orchestrator._harness_runtime(2048),
+                        prepare=lambda: slot.activate(orchestrator.client, settings.model, 2048))
+                    summary["questions"] = review_conflicts(runtime, summary)
+                finally:
+                    slot.close()
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
         elif args.decision or args.impact:
             archive = LongMemory(get_workspace(), settings.privacy_profile)
             graph = Decisions(Continuity(archive, get_workspace(), settings.privacy_profile))
@@ -4062,6 +4132,8 @@ def main(argv: list[str] | None = None) -> int:
                 'checkout': state.get('checkout'), 'patch': state.get('patch'),
                 'cycles_used': state.get('cycles_used', 0), 'cycles_left': state.get('cycles_left', 0),
                 'initial_acceptance': state.get('initial_acceptance'),
+                'impact_preview': state.get('impact_preview'), 'reduced_failure': state.get('reduced_failure'),
+                'context_budget': state.get('context_budget'), 'peak_context': state.get('peak_context'),
                 'decision_rules': state.get('decision_rules'), 'memory_conflicts': state.get('memory_conflicts'),
                 'independent_review': state.get('independent'), 'protected_files': len(state.get('test_baseline', {})),
                 'strategy': state.get('strategy'),

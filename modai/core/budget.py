@@ -26,3 +26,16 @@ def allocate(context, maximum, phase, snapshot, latency, used):
     return dict(phase=phase, output=output, history=history, tool_excerpt=evidence,
                 reserve=min(context // 2, output + 384), free_percent=free, pressure=pressure,
                 previous_seconds=round(latency, 2), dense=dense)
+
+
+def task_context(cap, snapshot, *, write, files, task_chars, previous=0, review=False):
+    """Select a discrete prompt budget. Never exceed the configured or loaded cap."""
+    pressure = snapshot.free_percent is not None and snapshot.free_percent < 30
+    complex_task = files > 1 or task_chars > 700 or previous >= 3400 or review
+    desired = 8192 if complex_task else 4096 if write or previous or task_chars > 200 else 2048
+    if pressure or snapshot.total_bytes and snapshot.total_bytes <= 8 * 2**30:
+        desired = min(desired, 4096)
+    for n in (8192, 4096, 2048):
+        if n <= min(cap, desired):
+            return n
+    return cap
