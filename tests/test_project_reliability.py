@@ -156,6 +156,9 @@ def test_review_fresh_context_usage_and_rollback(root, review, passed):
     request = runner.client.chat.call_args.kwargs
     assert not request.get("tools") and len(request["messages"]) == 2
     assert "WRITER_CLAIM" not in str(request) and "Count all items" in str(request)
+    evidence_prompt = json.loads(request["messages"][-1]["content"])
+    examples = evidence_prompt["existing_test_examples"]
+    assert "assert receipt.total == 3" in examples["test_bill.py"]
     assert state["activity"]["budget"]["output"] <= 2048
     evidence = state["verification"] if passed else state["rollback"]["failed_checks"]
     checks = {c["name"]: c["verdict"] for c in evidence["checks"]}
@@ -182,3 +185,31 @@ def test_benchmark_smoke():
     from scripts.benchmark_continuity import benchmark
     result = benchmark(3)
     assert result["passed"] and result["archive"]["runs"] == 3
+
+
+def test_review_only_uses_affected_baseline_tests(root):
+    from modai.quality.independent import related_examples
+    (root / "test_other.py").write_text("def test_other(): assert True")
+    harness = CodingHarness(runtime=ScriptedRuntime([]), workspace=root, run_dir=root.parent / "run",
+                            task="Fix prices.py", write_allowed=True)
+    harness.coding_tools.protected = snapshot(root, "guarded")
+    (root / "test_new.py").write_text("import prices")
+    assert set(related_examples(harness, ["prices.py"])) == {"test_bill.py"}
+
+
+def test_changed_source_during_model_review_blocks_delivery(root):
+    from modai.quality.independent import independent_review
+    from modai.models.base import ModelResponse
+    from modai.core.harness import HarnessResult
+    runtime = ScriptedRuntime([])
+    harness = CodingHarness(runtime=runtime, workspace=root, run_dir=root.parent / "run",
+                            task="Fix prices.py", write_allowed=True)
+
+    def change(*args, **kwargs):
+        (root / "prices.py").write_text("total = 99")
+        return ModelResponse(content='{"verdict":"PASS","reason":"OK"}')
+
+    runtime.generate = change
+    result = HarnessResult("completed", "", {}, ["prices.py"], {"checks": []}, 1, {})
+    check = independent_review(harness, result, [])
+    assert check.verdict == "FAIL" and "changed while" in check.errors[0]

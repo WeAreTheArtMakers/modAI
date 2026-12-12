@@ -164,7 +164,7 @@ modai --model lmstudio:google/gemma-4-e2b --mode solo --low-memory \
   "billing.py içindeki total fonksiyonunu düzelt. İki kalemden sonraki indirimler de toplama katılmalı. Testleri değiştirme ve doğrula."
 ```
 
-Proje kontrolleri geçince aynı yerel model ayrı bir konuşmada görevi, ilgili kararları, değişen dosyaları ve kontrol sonuçlarını inceler. Yazıcının konuşmasını veya başarı iddiasını görmez. Araç kullanamaz. İkinci bir model yüklemez. Aynı model iki aşamada da benzer hatalar yapabilir. Bu nedenle kabul testleri önemlidir.
+Proje kontrolleri geçince aynı yerel model ayrı bir konuşmada görevi, ilgili kararları, değişen dosyaları ve kontrol sonuçlarını inceler. Bağımlılık grafiğinde bulunan en fazla iki ilgili testten ilk 1.200 baytı da bağlam elverdiğince görür. Böylece örnek girdileri ve beklenen sonuçları kontrol edebilir. Yazıcının konuşmasını veya başarı iddiasını görmez. Araç kullanamaz. İkinci bir model yüklemez. Aynı model iki aşamada da benzer hatalar yapabilir. Bu nedenle kabul testleri önemlidir.
 
 Olumsuz, eksik veya okunamayan inceleme sonucu yama teslimini durdurur. İncelemeye sığmayan değişiklikleri daha küçük görevlere böl. İnceleme için değişen metin dosyalarının tamamı gönderilir. Toplam sınır bağlama göre en çok 10.000 bayttır. Kontrol sonuçlarını `modai --inspect-run RUN_ID` ile incele. Geri alma çalıştıysa sonuçlar `rollback.failed_checks` alanındadır.
 
