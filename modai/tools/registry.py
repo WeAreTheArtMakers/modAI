@@ -284,7 +284,20 @@ class ToolRegistry:
         method = getattr(self.tools, name, None)
         if not callable(method):
             raise KeyError(f"unknown tool: {name}")
-        result = method(**arguments)
+        try:
+            result = method(**arguments)
+        except ValueError as exc:
+            # A stale replacement can otherwise repeat until the no-progress limit.
+            if (name != "edit" or "old text must match exactly once" not in str(exc)
+                    or not allowed_schemas or not self.tools.policy.allows("read")
+                    or not any(item["function"]["name"] == "read" for item in allowed_schemas)):
+                raise
+            snapshot = self.tools.read(arguments["path"], end_line=40)
+            if snapshot["truncated"] or len(snapshot["content"]) > 1600:
+                raise
+            current = "\n".join(line.partition(" | ")[2] for line in snapshot["content"].split("\n"))
+            return {"error": str(exc), "current_text": current,
+                    "instruction": "No edit applied. Copy old exactly from current_text, including indentation."}
         if cache_key:
             self.evidence.put(cache_key, result)
         return result

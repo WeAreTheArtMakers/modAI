@@ -142,3 +142,16 @@ def test_noninteractive_cli_uses_nonzero_status_for_harness_failure(tmp_path: Pa
         code = main(["--workspace", str(tmp_path), "--no-internet", "Create index.html"])
     assert code == 1
     assert "NEEDS_ATTENTION" in capsys.readouterr().out
+
+
+def test_stale_edit_reports_current_text_only_with_read_access(tmp_path):
+    registry = _registry(tmp_path)
+    target = tmp_path / "a.py"
+    target.write_text("def f():\n    return 1\n")
+    args = {"path": "a.py", "edits": [{"old": "return 0", "new": "return 2"}]}
+    result = registry.execute("edit", args, allowed_schemas=registry.schemas())
+    assert result["current_text"] == "def f():\n    return 1"
+    assert "error" in result
+    with pytest.raises(ValueError, match="match exactly once"):
+        registry.execute("edit", args, allowed_schemas=registry.schemas(allowed_names={"edit"}))
+    assert target.read_text() == "def f():\n    return 1\n"
