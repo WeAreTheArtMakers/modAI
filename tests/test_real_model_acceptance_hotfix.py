@@ -85,6 +85,7 @@ def test_unadvertised_legacy_mutation_and_empty_edit_target_are_rejected(tmp_pat
     result = registry.execute("edit", {"path": "index.html", "edits": [{"old": "", "new": "x"}]},
                               allowed_schemas=schemas)
     assert result["invalid_fields"] == ["edits[0].old"]
+    assert "Read the target file" in result["error"]
 
 
 def _harness(root: Path, responses: list[ModelResponse], task: str, **kwargs):

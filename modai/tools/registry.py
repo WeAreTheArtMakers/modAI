@@ -17,7 +17,7 @@ SCHEMAS = [
     {"type": "function", "function": {"name": "grep", "description": "Search project text with ripgrep.", "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["pattern"]}}},
     {"type": "function", "function": {"name": "write", "description": "Create or fully replace a text file with ONE bounded chunk (max 4000 chars). USE THIS to create index.html, styles.css, app.js, or any new/changed file. Do NOT use bash to create files. For larger files, write a small valid scaffold first, then continue with append/edit.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Relative path, e.g. 'index.html' or 'src/styles.css'"}, "content": {"type": "string", "maxLength": MODEL_WRITE_MAX_CHARS, "description": "File content. Maximum 4000 characters per model tool call. For larger files, create a valid scaffold and continue with additional bounded mutations."}}, "required": ["path", "content"]}}},
     {"type": "function", "function": {"name": "append", "description": "Append a small bounded text chunk (max 4000 chars) to the END of an EXISTING text file. Use write() first to create/scaffold a new file; use edit for precise replacements; use append only when extending end-of-file content is appropriate.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Relative path of an existing file"}, "content": {"type": "string", "maxLength": MODEL_WRITE_MAX_CHARS, "description": "Continuation chunk, max 4000 characters. Never creates a missing file."}}, "required": ["path", "content"]}}},
-    {"type": "function", "function": {"name": "edit", "description": "Patch an existing file with exact-text replacements. Each 'old' must match exactly once.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "edits": {"type": "array", "items": {"type": "object", "properties": {"old": {"type": "string"}, "new": {"type": "string"}}, "required": ["old", "new"]}}}, "required": ["path", "edits"]}}},
+    {"type": "function", "function": {"name": "edit", "description": "Read the file before editing. Replace a nonempty 'old' copied exactly from the file. For insertion include the existing anchor line in both 'old' and 'new'. Each 'old' must match exactly once.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "edits": {"type": "array", "items": {"type": "object", "properties": {"old": {"type": "string", "minLength": 1}, "new": {"type": "string"}}, "required": ["old", "new"]}}}, "required": ["path", "edits"]}}},
     {"type": "function", "function": {"name": "bash", "description": "Run ONE allowlisted program as an argument array (NOT a shell string). Allowed programs: python3 pytest node npm npx go cargo make rg grep find ls pwd cat head tail wc git. Do NOT pass 'bash', 'sh', 'touch', 'echo', 'curl', 'mv', 'cp' — they are blocked. To create files use the write tool instead.", "parameters": {"type": "object", "properties": {"argv": {"type": "array", "items": {"type": "string"}, "description": "e.g. [\"ls\", \".\"] or [\"python3\", \"-m\", \"pytest\"] — never ['bash','-c','...']"}, "timeout": {"type": "integer"}}, "required": ["argv"]}}},
     {"type": "function", "function": {"name": "git", "description": "Run a read-only git subcommand.", "parameters": {"type": "object", "properties": {"argv": {"type": "array", "items": {"type": "string"}}}, "required": ["argv"]}}},
     {"type": "function", "function": {"name": "delegate", "description": "Ask one bounded read-only specialist to gather independent evidence. Use only when independent inspection materially helps.", "parameters": {"type": "object", "properties": {"task": {"type": "string"}, "focus": {"type": "string"}}, "required": ["task"]}}},
@@ -159,9 +159,13 @@ class ToolRegistry:
         # calls receive a bounded diagnostic with no private path values.
         if allowed_schemas is None and "path" in invalid:
             raise PermissionError("invalid or disallowed workspace-relative path")
+        error = "Arguments do not match the granted tool schema; no operation was executed."
+        if canonical == "edit" and any(field.endswith(".old") for field in invalid):
+            error = ("No edits applied. Read the target file now. Copy a nonempty, unique line "
+                     "verbatim into old. To insert text, include that line in new as well.")
         return {
             "error_code": "INVALID_TOOL_ARGUMENTS",
-            "error": "Arguments do not match the granted tool schema; no operation was executed.",
+            "error": error,
             "tool": canonical if canonical in available or schema is not None else "<unavailable>",
             "missing_required": sorted(set(missing))[:8],
             "invalid_fields": sorted(set(invalid))[:8],
@@ -197,7 +201,9 @@ class ToolRegistry:
             compact['checks'] = [{'name': item['name'], 'verdict': item['verdict'],
                                   'errors': item.get('errors', [])[:16]} for item in report.get('checks', [])]
             if report.get('verdict') == 'FAIL':
-                compact['error'] = 'Repair these concrete failures; preserve existing working navigation targets.'
+                compact['error'] = 'Repair the listed failures. Preserve existing passing behavior.'
+                if any(item['name'] == 'browser_quality' for item in compact['checks']):
+                    compact['error'] += ' Preserve existing working navigation targets.'
             else:
                 compact['instruction'] = 'Checks passed. Do not run verify again unless files change; finish remaining objective or return final.'
             return compact
