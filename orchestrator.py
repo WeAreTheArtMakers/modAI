@@ -3032,7 +3032,7 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
                 orchestrator.forced_skills = list(dict.fromkeys(getattr(orchestrator, 'forced_skills', []) + [name]))[-3:]
                 ui.event('score', f'SKILL {name}')
                 if ':' in command and value.strip():
-                    ui.final(orchestrator.run_task(value.strip()), status=orchestrator._last_harness_status)
+                    ui.final(orchestrator.run_task(value.strip()), status=getattr(orchestrator, "_last_harness_status", None))
             except ValueError as exc:
                 ui.event('error', str(exc))
         elif command == "/clear":
@@ -3140,7 +3140,7 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
                 ui.event("error", str(exc))
         elif command == "/resume":
             try:
-                ui.final(orchestrator.resume(value.strip() or None), status=orchestrator._last_harness_status)
+                ui.final(orchestrator.resume(value.strip() or None), status=getattr(orchestrator, "_last_harness_status", None))
             except (RuntimeError, ValueError, TimeoutError) as exc:
                 ui.event("error", str(exc))
             except KeyboardInterrupt:
@@ -3150,7 +3150,7 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
                 ui.event("warn", ui.t("Kullanım: /new GÖREV", "Usage: /new TASK"))
             else:
                 try:
-                    ui.final(orchestrator.run_task(value.strip()), status=orchestrator._last_harness_status)
+                    ui.final(orchestrator.run_task(value.strip()), status=getattr(orchestrator, "_last_harness_status", None))
                 except (RuntimeError, ValueError, TimeoutError) as exc:
                     ui.event("error", str(exc))
         elif command == "/hybrid":
@@ -3160,14 +3160,14 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
                 ui.event("warn", ui.t("Kullanım: /hybrid GÖREV", "Usage: /hybrid TASK"))
             else:
                 try:
-                    ui.final(orchestrator.run_task(value.strip(), allow_cloud=True), status=orchestrator._last_harness_status)
+                    ui.final(orchestrator.run_task(value.strip(), allow_cloud=True), status=getattr(orchestrator, "_last_harness_status", None))
                 except (RuntimeError, ValueError, TimeoutError) as exc:
                     ui.event("error", str(exc))
         elif command.startswith("/"):
             ui.event("warn", ui.t("Bilinmeyen komut; /help yazın", "Unknown command; type /help"))
         else:
             try:
-                ui.final(orchestrator.run_task(task), status=orchestrator._last_harness_status)
+                ui.final(orchestrator.run_task(task), status=getattr(orchestrator, "_last_harness_status", None))
             except (RuntimeError, ValueError, TimeoutError) as exc:
                 ui.event("error", str(exc))
             except KeyboardInterrupt:
@@ -3222,7 +3222,7 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
                         "Tek-prompt yerel çalışma başladı · yazma yetkisi: açık",
                         "One-prompt local run started · write permission: enabled",
                     ))
-                    ui.final(orchestrator.run_task(task, write_allowed=True, allow_cloud=False), status=orchestrator._last_harness_status)
+                    ui.final(orchestrator.run_task(task, write_allowed=True, allow_cloud=False), status=getattr(orchestrator, "_last_harness_status", None))
                 except (RuntimeError, ValueError, TimeoutError) as exc:
                     ui.event("error", str(exc))
                 except KeyboardInterrupt:
@@ -3248,7 +3248,7 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
             if run_choice is not None:
                 dashboard.clear()
                 try:
-                    ui.final(orchestrator.resume(runs[run_choice]["id"]), status=orchestrator._last_harness_status)
+                    ui.final(orchestrator.resume(runs[run_choice]["id"]), status=getattr(orchestrator, "_last_harness_status", None))
                 except (RuntimeError, ValueError, TimeoutError) as exc:
                     ui.event("error", str(exc))
                 except KeyboardInterrupt:
