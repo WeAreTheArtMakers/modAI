@@ -4,13 +4,15 @@ import difflib
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
 from .policy import ToolPolicy
+from modai.core.continuity import change_example, fingerprint
+from modai.core.checkpoints import Checkpoints, replace_bytes
 from modai.security import redact, sensitive_path
 
 
@@ -27,6 +29,27 @@ BOOTSTRAP_WRITE_TARGET_CHARS = 2500
 RESCUE_EVIDENCE_MAX_CHARS = 2500
 
 
+def unnumber_edit(text, old, new):
+    """Recognize an exact, complete read() rendering on both sides of an edit."""
+    before, after = old.split("\n"), new.split("\n")
+    number = before[0].partition(" | ")[0].strip()
+    if not number.isascii() or not number.isdigit() or len(number) > 7 or len(before) != len(after):
+        return old, new
+    start = int(number)
+    if start < 1:
+        return old, new
+    source = text.split("\n")[start-1:start-1+len(before)]
+    if len(source) != len(before):
+        return old, new
+    stripped = []
+    for n, line, old_line, new_line in zip(range(start, start+len(before)), source, before, after):
+        prefix = f"{n:>5} | "
+        if old_line != prefix + line or not new_line.startswith(prefix):
+            return old, new
+        stripped.append(new_line[len(prefix):])
+    return "\n".join(source), "\n".join(stripped)
+
+
 class CodingTools:
     def __init__(self, workspace: Path, policy: ToolPolicy, log_dir: Path,
                  max_output_chars: int = 12000, privacy_profile: str = "guarded") -> None:
@@ -37,6 +60,10 @@ class CodingTools:
         self.max_output_chars = max_output_chars
         self.privacy_profile = privacy_profile
         self.mutated_paths: set[str] = set()
+        self.checkpoints: Checkpoints | None = None
+        self.protected = None
+        self.experience = None
+        self.repair_examples = None
 
     def _path(self, value: str = ".", *, must_exist: bool = False) -> Path:
         candidate = (self.workspace / value).resolve()
@@ -128,17 +155,16 @@ class CodingTools:
                 "truncated": len(output) > self.max_output_chars}
 
     def _atomic_write(self, target: Path, data: bytes) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
-        try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp_name, target)
-        finally:
-            if os.path.exists(temp_name):
-                os.unlink(temp_name)
+        if self.protected is not None and self._relative(target) in self.protected:
+            raise PermissionError("Protected test or configuration. Repair the implementation.")
+        if self.checkpoints:
+            self.checkpoints.before_write(target, data)
+        example = ""
+        if self.repair_examples is not None and target.is_file() and target.stat().st_size <= 64000:
+            example = change_example(target.read_text(encoding="utf-8", errors="replace"), data.decode("utf-8", "replace"))
+        replace_bytes(target, data, target.stat().st_mode if target.exists() else 0o600)
+        if example:
+            self.repair_examples[self._relative(target)] = example
 
     def write(self, path: str, content: str) -> dict[str, Any]:
         if len(content.encode("utf-8")) > 2_000_000:
@@ -146,7 +172,9 @@ class CodingTools:
         target = self._path(path)
         before = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
         if before == content:
-            return {"path": path, "changed": False, "reason": "content is unchanged"}
+            return {"path": path, "changed": False, "reason": "content is unchanged",
+                    "hint": "The edit repeats existing code. Derive a different replacement from the failing "
+                            "test or expected behavior before trying again."}
         self._atomic_write(target, content.encode("utf-8"))
         self.mutated_paths.add(self._relative(target))
         return {"path": self._relative(target), "changed": True,
@@ -182,6 +210,25 @@ class CodingTools:
     def edit(self, path: str, edits: list[dict[str, str]]) -> dict[str, Any]:
         target = self._path(path, must_exist=True)
         raw = target.read_bytes()
+        name = self._relative(target)
+        key = fingerprint(name, raw, edits) if self.experience else ""
+        if self.experience:
+            try:
+                if self.experience.rejected(key):
+                    raise ValueError("Repeated failed edit with identical file and arguments. Read current lines and choose a different exact match.")
+            except sqlite3.Error:
+                self.experience = None
+        try:
+            return self._edit_text(path, target, raw, edits)
+        except ValueError as exc:
+            if self.experience and ("old text" in str(exc) or "edits overlap" in str(exc)):
+                try:
+                    self.experience.reject(key, name, str(exc))
+                except sqlite3.Error:
+                    self.experience = None
+            raise
+
+    def _edit_text(self, path, target, raw, edits):
         bom = raw.startswith(b"\xef\xbb\xbf")
         text = raw[3:].decode("utf-8") if bom else raw.decode("utf-8")
         newline = "\r\n" if "\r\n" in text else "\n"
@@ -190,6 +237,8 @@ class CodingTools:
         for index, edit in enumerate(edits):
             old = str(edit.get("old", "")).replace("\r\n", "\n")
             new = str(edit.get("new", "")).replace("\r\n", "\n")
+            if " | " in old and " | " in new and old not in normalized:
+                old, new = unnumber_edit(normalized, old, new)
             if not old:
                 raise ValueError(f"edit {index}: old text must not be empty")
             count = normalized.count(old)
@@ -205,7 +254,9 @@ class CodingTools:
         for start, end, replacement in reversed(ordered):
             updated = updated[:start] + replacement + updated[end:]
         if updated == normalized:
-            return {"path": path, "changed": False, "reason": "content is unchanged"}
+            return {"path": path, "changed": False, "reason": "content is unchanged",
+                    "hint": "The edit repeats existing code. Derive a different replacement from the failing "
+                            "test or expected behavior before trying again."}
         serialized = updated.replace("\n", newline).encode("utf-8")
         if bom:
             serialized = b"\xef\xbb\xbf" + serialized
@@ -226,10 +277,16 @@ class CodingTools:
         if argv[0] in {"python", "python3"}:
             argv = [sys.executable, *argv[1:]]
         log_path = self.log_dir / f"command-{len(list(self.log_dir.glob('command-*.log'))) + 1:04d}.log"
+        env = None
+        if argv[:3] == [sys.executable, "-m", "pytest"]:
+            # Python's timestamp cache can accept same-size edits within one second.
+            # Isolate imports without deleting user caches or writing new bytecode.
+            env = dict(os.environ, PYTHONPYCACHEPREFIX=str(log_path.with_suffix(".cache").resolve()),
+                       PYTHONDONTWRITEBYTECODE="1")
         descriptor = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(descriptor, "wb") as log:
-                process = subprocess.run(argv, cwd=self.workspace, stdout=log, stderr=subprocess.STDOUT,
+                process = subprocess.run(argv, cwd=self.workspace, env=env, stdout=log, stderr=subprocess.STDOUT,
                                          timeout=max(1, min(int(timeout), 900)), check=False)
         finally:
             # Also scrub timeout/failure logs; keep auxiliary output bounded.

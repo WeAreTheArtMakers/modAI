@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from modai.core.contracts import acceptance_contract, infer_contract
+from modai.security import sensitive_path
+from .python_checks import inspect_python
 from .test_plan import discover_commands
 
 
@@ -52,18 +56,30 @@ def requires_artifact_change(task: str) -> bool:
     ))
 
 
-def project_snapshot(workspace: Path, limit: int = 160) -> str:
-    files: list[str] = []
-    for item in sorted(workspace.rglob("*")):
-        # v4.1: harness-internal paths stay out of model-facing discovery.
-        if any(part in {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache",
-                        ".modai", ".benchmark_run", ".run"} for part in item.parts):
-            continue
-        files.append(str(item.relative_to(workspace)) + ("/" if item.is_dir() else ""))
-        if len(files) >= limit:
-            files.append("…")
+def project_snapshot(workspace: Path, limit: int = 160, *, task: str = "", profile: str = "guarded") -> str:
+    ignored = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache",
+               ".modai", ".benchmark_run", ".run", "dist", ".next"}
+    targets = set(re.findall(r"[\w./-]+\.[\w]+", task.casefold()))
+    terms = set(re.findall(r"\w{3,}", task.casefold()))
+    ranked = []
+    for root, dirs, files in os.walk(workspace):
+        directory = Path(root)
+        dirs[:] = sorted(d for d in dirs if d not in ignored and not (directory / d).is_symlink()
+                         and not sensitive_path(directory / d, workspace, profile))
+        for name in dirs + sorted(files):
+            item = directory / name
+            if item.is_symlink() or sensitive_path(item, workspace, profile):
+                continue
+            relative = item.relative_to(workspace).as_posix()
+            explicit = relative.casefold() in targets or name.casefold() in targets
+            matches = len(terms.intersection(re.findall(r"\w+", relative.casefold())))
+            ranked.append((not explicit, -matches, relative + ("/" if item.is_dir() else "")))
+        if len(ranked) >= 5000:
             break
-    return "\n".join(files) or "(empty directory)"
+    lines = [row[-1] for row in sorted(ranked)[:limit]]
+    if len(ranked) > limit:
+        lines.append("…")
+    return "\n".join(lines)[:6000] or "(empty directory)"
 
 
 def project_instructions(workspace: Path) -> str:
@@ -77,12 +93,13 @@ def project_instructions(workspace: Path) -> str:
 
 class ProjectVerifier:
     def __init__(self, workspace: Path, task: str, command_runner: Callable[[list[str], int], dict[str, Any]],
-                 write_allowed: bool = True, allow_project_commands: bool = True) -> None:
+                 write_allowed: bool = True, allow_project_commands: bool = True, privacy_profile: str = 'guarded') -> None:
         self.workspace = workspace
         self.task = task
         self.command_runner = command_runner
         self.write_allowed = write_allowed
         self.allow_project_commands = allow_project_commands
+        self.privacy_profile = privacy_profile
         self.sequence = 0
 
     def _command_checks(self) -> list[CheckResult]:
@@ -116,6 +133,14 @@ class ProjectVerifier:
                               contract.as_dict())] if contract.files else []
         if self.write_allowed and requires_artifact_change(self.task) and not changed_paths:
             checks.append(CheckResult('artifact_change', 'FAIL', ['No requested artifact was changed; existing files alone do not prove task completion']))
+        if any(path.endswith(".py") for path in changed_paths):
+            errors, warnings = inspect_python(self.workspace, changed_paths, self.privacy_profile)
+            checks.append(CheckResult("python_quality", "FAIL" if errors else "PASS", errors,
+                                      {"warnings": warnings}))
+        if contract.files:
+            extras = sorted(set(changed_paths) - set(contract.files))
+            if extras:
+                checks[0].details["warnings"] = ["Check scope of additional changes: " + ", ".join(extras[:10])]
         checks.extend(self._command_checks())
         if is_static_site_task(self.task, self.workspace):
             from runtime_context import set_workspace

@@ -47,7 +47,17 @@ class VerificationPhase:
         return digest.hexdigest()
 
     def _verify(self) -> Any:
-        key = self._verification_key()
+        baseline = self.coding_tools.protected
+        if baseline is not None:
+            from modai.quality.independent import integrity
+            from modai.quality.project import VerificationReport
+            check = integrity(self.workspace, baseline)
+            if check.verdict == "FAIL":
+                report = VerificationReport("FAIL", [check], 0, sorted(self.coding_tools.mutated_paths))
+                self.session.append({"type": "verification", "report": report.as_dict()})
+                self.events.emit("verification_finished", **report.as_dict())
+                return report
+        key = None if self.probes else self._verification_key()
         cached = getattr(self, '_verification_cache', None)
         if (key and cached and cached[0] == key and cached[2].verdict == 'PASS'
                 and time.monotonic() - cached[1] < 30):
@@ -69,18 +79,34 @@ class VerificationPhase:
             except Exception as exc:
                 report.checks.append(CheckResult('text_contrast', 'FAIL', [f'Contrast evidence unavailable: {exc}']))
                 report.verdict = 'FAIL'
-        if report.verdict == 'PASS' and self.visual_review_enabled and 'landing-page-design' in self.active_skills:
-            if self._visual_attempts < 2 and (self._visual_attempts == 0 or self._visual_result.get('verdict') != 'UNAVAILABLE'):
-                from modai.quality.visual import review
-                self.events.emit('visual_review_started', attempt=self._visual_attempts + 1)
-                self._visual_result, response = review(self.runtime, self.workspace, self.task)
-                self._visual_attempts += 1
-                if response:
-                    self._model_calls += 1
-                    self._record_usage(response)
-                self.events.emit('visual_review_finished', **self._visual_result)
         visual_check = next((check for check in report.checks if check.name == 'visual_design'), None)
-        if visual_check is not None:
+        rendered = any(c.name == 'browser_quality' and c.verdict == 'PASS' for c in report.checks)
+        if report.verdict == 'PASS' and self.visual_review_enabled and rendered:
+            from modai.quality.visual import review, screenshot_digest
+            if visual_check is None:
+                from modai.quality.project import CheckResult
+                visual_check = CheckResult("visual_design", "UNAVAILABLE")
+                report.checks.append(visual_check)
+            digest = screenshot_digest(self.workspace)
+            if not digest:
+                self._visual_result = {"verdict": "UNAVAILABLE", "reason": "Screenshots unavailable"}
+                self._visual_digest = None
+            elif digest != getattr(self, "_visual_digest", None):
+                self._visual_digest = digest
+                if self._visual_attempts < 2:
+                    self.events.emit('visual_review_started', attempt=self._visual_attempts + 1)
+                    self._visual_result, response = review(self.runtime, self.workspace, self.task)
+                    self._visual_attempts += 1
+                    if response:
+                        self._model_calls += 1
+                        self._record_usage(response)
+                    self.events.emit('visual_review_finished', **self._visual_result)
+                elif self._visual_result.get("verdict") != "FAIL":
+                    self._visual_result = {"verdict": "UNAVAILABLE", "reason": "Visual review limit reached"}
+                else:
+                    self._visual_result = {"verdict": "FAIL", "blocking_changes": [
+                        "Visual review failed twice. Current screenshots require a new review."]}
+        if visual_check is not None and report.verdict == "PASS":
             if self._visual_result.get('verdict') == 'FAIL':
                 visual_check.verdict = 'FAIL'
                 visual_check.errors = ([str(x) for x in self._visual_result.get('blocking_changes', [])]
@@ -94,6 +120,38 @@ class VerificationPhase:
                 self._visual_result = {'verdict': 'UNAVAILABLE',
                     'reason': self._visual_result.get('reason', 'No capable independent vision review was run')}
                 visual_check.details = dict(self._visual_result)
+        if self.probes:
+            from modai.quality.probes import run_cases
+            check = run_cases(self.workspace, self.probes, self.privacy_profile, self.allow_project_commands)
+            if check.details.get("failures") and not getattr(self, "_reduced_once", False):
+                from modai.quality.shrink import reduce_failure
+                self._reduced_once = True
+                reduced = reduce_failure(self.workspace, self.probes, check, self.privacy_profile,
+                                         self.allow_project_commands)
+                if reduced:
+                    check.details["reduced_failure"] = reduced
+                    check.errors.insert(0, "Reproduced separately: " + reduced["error"])
+            report.checks.append(check)
+            if check.verdict == "FAIL":
+                report.verdict = "FAIL"
+        if self.work_plan:
+            from modai.core.work_plan import missing_targets
+            from modai.quality.project import CheckResult
+            missing = missing_targets(self.work_plan, self.coding_tools.mutated_paths, self.workspace)
+            if missing:
+                report.checks.append(CheckResult("work_plan", "FAIL",
+                    [f"required file is missing or empty: {name}" for name in missing]))
+                report.verdict = "FAIL"
+        if baseline is not None:
+            check = integrity(self.workspace, baseline)
+            report.checks.append(check)
+            if check.verdict == "FAIL":
+                report.verdict = "FAIL"
+        if (self.coding_tools.checkpoints and not self.independent and report.verdict == "PASS"
+                and any(c.verdict == "PASS" and c.name in {"acceptance", "pytest", "go test", "cargo test", "browser_quality",
+                                                             "npm test", "pnpm test", "yarn test", "bun test"}
+                        for c in report.checks)):
+            self.coding_tools.checkpoints.verified(self.coding_tools.mutated_paths)
         self.session.append({"type": "verification", "report": report.as_dict()})
         self.events.emit("verification_finished", **report.as_dict())
         self._verification_cache = (key, time.monotonic(), report)
@@ -257,7 +315,7 @@ class VerificationPhase:
         }
 
         for check in report.checks:
-            if check.verdict == "PASS":
+            if check.verdict != "FAIL":
                 continue
 
             failure: dict[str, Any] = {"validator": check.name, "errors": []}

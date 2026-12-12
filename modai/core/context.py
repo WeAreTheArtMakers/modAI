@@ -13,25 +13,30 @@ class ContextManager:
         self.max_tokens = max_tokens
         self.reserve_tokens = min(reserve_tokens, max_tokens // 2)
 
-    def needs_compaction(self, messages: list[dict[str, Any]]) -> bool:
-        return estimated_tokens(messages) > self.max_tokens - self.reserve_tokens
+    def needs_compaction(self, messages: list[dict[str, Any]], tool_tokens: int = 0) -> bool:
+        return estimated_tokens(messages) + tool_tokens > self.max_tokens - self.reserve_tokens
 
-    def compact(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def compact(self, messages: list[dict[str, Any]], tool_tokens: int = 0) -> list[dict[str, Any]]:
         """Retain policy, task/criteria and recent errors; token counts are estimates."""
         system = [item for item in messages if item.get("role") == "system"
                   and not str(item.get('content', '')).startswith('Earlier transcript was compacted.')]
-        original_objective = [item for item in messages if item.get("role") == "user"][:1]
-        objective = original_objective
-        if objective and "\n\nCURRENT PROJECT TREE\n" in str(objective[0].get("content", "")):
-            # The snapshot is disk-derived and quickly stale. Keep the user's
-            # objective/criteria, not a duplicate repository listing.
-            objective = [{**objective[0], "content": str(objective[0]["content"]).split(
-                "\n\nCURRENT PROJECT TREE\n", 1)[0] +
-                "\n\nProject tree omitted during compaction; inspect targeted files if needed."}]
+        users = [m for m in messages if m.get("role") == "user"]
+        original_objective = users[:1]
+        for marker in ("OBJECTIVE\n", "FOLLOW-UP\n", "STEERING", "ROLLBACK after failed validation"):
+            item = next((m for m in reversed(users) if str(m.get("content", "")).startswith(marker)), None)
+            if item and item not in original_objective:
+                original_objective.append(item)
+        objective = []
+        for item in original_objective:
+            text, tree, rest = str(item.get("content", "")).partition("\n\nCURRENT PROJECT TREE\n")
+            if tree:
+                text += "\n\nProject tree omitted during compaction.\n" + rest.partition("\n\n")[2]
+            objective.append({**item, "content": text})
         tail = messages[-12:]
-        recent_error = next((item for item in reversed(messages[:-12])
-                             if item.get("role") == "user" and any(marker in str(item.get("content", ""))
-                             for marker in ("VALIDATION FAILED", "REVIEW FINDINGS", "CHECKPOINT FAILED"))), None)
+        recent_error = next((item for item in reversed(users) if item not in original_objective
+                             and any(marker in str(item.get("content", "")) for marker in
+                                     ("VALIDATION FAILED", "REVIEW FINDINGS", "CHECKPOINT FAILED",
+                                      '"mode": "REPAIR"'))), None)
         # Never retain an orphan tool result or an assistant tool call without its result.
         call_ids = {str(call.get("id")) for item in tail for call in item.get("tool_calls", [])
                     if isinstance(call, dict)}
@@ -53,7 +58,7 @@ class ContextManager:
         )}
         # Keep system policy, project context and skill bodies. Evict a tool
         # call and ALL of its results together, never individual messages.
-        clean = [m for m in clean if m not in system and m not in original_objective]
+        clean = [m for m in clean if m.get("role") != "system" and m not in original_objective and m != recent_error]
         groups: list[list[dict[str, Any]]] = []
         for item in clean:
             if item.get('role') == 'tool' and groups and groups[-1][0].get('tool_calls'):
@@ -63,10 +68,22 @@ class ContextManager:
         fixed = system + objective + [summary]
         if recent_error is not None:
             fixed.append({**recent_error, "content": str(recent_error.get("content", ""))[:2400]})
-        while groups and estimated_tokens(fixed + [m for g in groups for m in g]) > self.max_tokens - self.reserve_tokens:
+        while groups and estimated_tokens(fixed + [m for g in groups for m in g]) + tool_tokens > self.max_tokens - self.reserve_tokens:
             if len(groups) == 1 and groups[0][0].get('role') == 'user':
                 groups[0][0] = {**groups[0][0], 'content': str(groups[0][0].get('content', ''))[:2400]}
                 break
             groups.pop(0)
         compacted = fixed + [m for g in groups for m in g]
+        # Never shorten the user objective or harness policy. First shed derived evidence.
+        budget = self.max_tokens - self.reserve_tokens - tool_tokens
+        for prefix in ("Task reference material", "Project history"):
+            excess = estimated_tokens(compacted) - budget
+            if excess <= 0:
+                break
+            for i, item in enumerate(compacted):
+                text = str(item.get("content", ""))
+                if item.get("role") == "system" and text.startswith(prefix):
+                    keep = max(180, len(text) - excess * 4 - 100)
+                    if keep < len(text):
+                        compacted[i] = {**item, "content": text[:keep] + "\n[Excerpt truncated. Check the original.]"}
         return compacted

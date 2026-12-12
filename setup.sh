@@ -3,16 +3,22 @@ set -euo pipefail
 
 cd "${0:A:h}"
 
-echo "==> Checking Ollama..."
-if ! command -v ollama >/dev/null 2>&1; then
-  echo "HATA: Ollama bulunamadı. https://ollama.com/download adresinden kurun." >&2
-  exit 1
+if (( $# > 1 )) || [[ -n "${1:-}" && "$1" != "--lmstudio" ]]; then
+  echo "Usage: ./setup.sh [--lmstudio]" >&2
+  exit 2
 fi
-ollama --version
+if [[ "${1:-}" != "--lmstudio" ]]; then
+  echo "==> Checking Ollama..."
+  if ! command -v ollama >/dev/null 2>&1; then
+    echo "HATA: Ollama bulunamadı. https://ollama.com/download adresinden kurun." >&2
+    exit 1
+  fi
+  ollama --version
 
-if ! ollama list >/dev/null 2>&1; then
-  echo "HATA: Ollama servisine bağlanılamadı. Ollama uygulamasını açın veya 'ollama serve' çalıştırın." >&2
-  exit 1
+  if ! ollama list >/dev/null 2>&1; then
+    echo "HATA: Ollama servisine bağlanılamadı. Ollama uygulamasını açın veya 'ollama serve' çalıştırın." >&2
+    exit 1
+  fi
 fi
 
 echo "==> Checking Python..."
@@ -47,16 +53,20 @@ if [[ ! -f config.json ]]; then
   cp config.example.json config.json
 fi
 
-echo "==> Analyzing hardware and selecting the local model..."
-base_model="${MODAI_BASE_MODEL:-$(python model_advisor.py --model-only)}"
-echo "    Recommended/selected base model: $base_model"
-echo "    Override example: MODAI_BASE_MODEL=qwen3.5:4b ./setup.sh"
-ollama pull "$base_model"
-generated_modelfile=".venv/MODAI.Modelfile"
-python model_advisor.py --base-model "$base_model" --render "$generated_modelfile"
+if [[ "${1:-}" == "--lmstudio" ]]; then
+  echo "LM Studio: modai menüsünde Model ve parametreler üzerinden model seçin."
+else
+  echo "==> Analyzing hardware and selecting the local model..."
+  base_model="${MODAI_BASE_MODEL:-$(python model_advisor.py --model-only)}"
+  echo "    Recommended/selected base model: $base_model"
+  echo "    Override example: MODAI_BASE_MODEL=qwen3.5:4b ./setup.sh"
+  ollama pull "$base_model"
+  generated_modelfile=".venv/MODAI.Modelfile"
+  python model_advisor.py --base-model "$base_model" --render "$generated_modelfile"
 
-echo "==> Creating model mod-agent from the selected base..."
-ollama create mod-agent -f "$generated_modelfile"
+  echo "==> Creating model mod-agent from the selected base..."
+  ollama create mod-agent -f "$generated_modelfile"
+fi
 
 echo "==> Running local tests..."
 python -m pytest -q

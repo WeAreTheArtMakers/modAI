@@ -101,9 +101,11 @@ class LocalInferenceScheduler:
     def __init__(self, runtime: ModelRuntime, *, max_waiters: int = 8,
                  wait_timeout: float = 720.0,
                  probe: Callable[[], ResourceSnapshot] = mac_resource_snapshot,
-                 minimum_free_percent: int = 12) -> None:
+                 minimum_free_percent: int = 12, prepare: Callable[[], None] | None = None) -> None:
+        self.prepare = prepare
         self.runtime = runtime
         self.provider = runtime.provider
+        self.client = getattr(runtime, "client", None)
         self.model = runtime.model
         self.supports_native_tools = runtime.supports_native_tools
         self.max_waiters = max(1, max_waiters)
@@ -164,16 +166,31 @@ class LocalInferenceScheduler:
                 self._condition.notify_all()
                 raise
         try:
-            snapshot = self.probe()
-            if snapshot.free_percent is not None and snapshot.free_percent < self.minimum_free_percent:
-                self.paused_reason = f"measured free memory {snapshot.free_percent}% below {self.minimum_free_percent}%"
-                raise InferencePaused(self.paused_reason)
-            if (snapshot.free_percent is not None and snapshot.free_percent < 25
-                    and snapshot.swapout_pages_per_second is not None
-                    and snapshot.swapout_pages_per_second >= 64):
-                self.paused_reason = (f"active swap pressure: {snapshot.swapout_pages_per_second} "
-                                      f"pages/s at {snapshot.free_percent}% free memory")
-                raise InferencePaused(self.paused_reason)
+            if self.prepare:
+                try:
+                    self.prepare()
+                except RuntimeError as exc:
+                    self.paused_reason = str(exc)
+                    raise InferencePaused(str(exc)) from exc
+            # Dynamic loads can cause a short burst of paging. Wait without generating,
+            # then checkpoint if pressure persists. Existing schedules still pause immediately.
+            retries = 3 if self.prepare else 0
+            for attempt in range(retries + 1):
+                snapshot = self.probe()
+                free, rate = snapshot.free_percent, snapshot.swapout_pages_per_second
+                if free is not None and free < self.minimum_free_percent:
+                    reason = f"measured free memory {free}% below {self.minimum_free_percent}%"
+                elif free is not None and free < 25 and rate is not None and rate >= 64:
+                    reason = f"active swap pressure: {rate} pages/s at {free}% free memory"
+                else:
+                    break
+                if attempt == retries:
+                    self.paused_reason = reason
+                    raise InferencePaused(reason)
+                with self._condition:
+                    self._condition.wait_for(lambda: self._cancelled, timeout=2 ** (attempt + 1))
+                    if self._cancelled:
+                        raise InferencePaused("local inference was cancelled")
             kwargs = {"on_text": on_text, "max_output_tokens": max_output_tokens}
             if self._reduced_context:
                 kwargs["_reduced_context"] = _reduced_context

@@ -25,9 +25,10 @@ class AdaptiveOrchestra:
                  research_runtime: ModelRuntime, *, task: str, workspace: Path,
                  run_dir: Path, state: dict[str, Any], network_enabled: bool,
                  privacy_profile: str, progress: Callable[[str, str], None],
-                 persist: Callable[[], None]) -> None:
+                 persist: Callable[[], None], review_runtime: ModelRuntime | None = None) -> None:
         self.harness = harness
         self.scheduler = scheduler
+        self.review_runtime = review_runtime or scheduler
         self.research_runtime = research_runtime
         self.task = task
         self.workspace = workspace
@@ -38,7 +39,7 @@ class AdaptiveOrchestra:
         self.progress = progress
         self.persist = persist
         self.index = RunIndex(run_dir, workspace)
-        self.index.recover(harness.session.records())
+        self.index.recover(harness.session.iter_records())
         self.acceptance = acceptance_contract(task, workspace)
         previous_source = state.get("acceptance_source_hash")
         self.source_changed = bool(previous_source and previous_source != self.acceptance.source_hash
@@ -71,11 +72,12 @@ class AdaptiveOrchestra:
         self.persist()
 
     def _artifact(self, stage: str) -> dict[str, Any]:
-        for record in reversed(self.harness.session.records()):
+        artifact = {}
+        for record in self.harness.session.iter_records():
             if record.get("type") == "orchestra_stage" and record.get("stage") == stage and record.get("state") == "completed":
                 value = record.get("artifact")
-                return value if isinstance(value, dict) else {}
-        return {}
+                artifact = value if isinstance(value, dict) else {}
+        return artifact
 
     def _account(self, usage: dict[str, Any] | None) -> None:
         if usage:
@@ -103,13 +105,14 @@ class AdaptiveOrchestra:
 
     def _review(self, paths: list[str], verification: dict[str, Any]) -> dict[str, Any]:
         before = self.index.current_artifact_hashes(paths)
-        reviewer = ReadOnlyReviewer(self.scheduler, self.workspace, self.run_dir / "review-logs",
+        reviewer = ReadOnlyReviewer(self.review_runtime, self.workspace, self.run_dir / "review-logs",
                                     self.privacy_profile)
         review = reviewer.review(self.task, paths, verification, self.acceptance.as_dict())
         self._account(review.pop("_usage", None))
         after = self.index.current_artifact_hashes(paths)
         if before != after:
             raise ReviewError("workspace outputs changed during read-only review")
+        review["model"] = self.review_runtime.model
         review["hashes"] = after
         return review
 
@@ -171,7 +174,7 @@ class AdaptiveOrchestra:
                 self.harness.reference_context = handoff
                 coder_started = any(record.get("type") == "message" and
                                     "persistent coding agent in MODAI" in str(record.get("message", {}).get("content", ""))
-                                    for record in self.harness.session.records())
+                                    for record in self.harness.session.iter_records())
                 if source_changed and coder_started:
                     self.harness.session.append_message({"role": "user", "content": (
                         "ACCEPTANCE SOURCE CHANGED. Recheck the current task/README checklist before claiming completion:\n"
@@ -196,7 +199,9 @@ class AdaptiveOrchestra:
             baseline = last_final.get("hashes") if isinstance(last_final.get("hashes"), dict) else None
             drift = self.index.artifact_changes(tracked_paths, expected=baseline)
             previous_review = self._artifact("review")
-            review_needs_refresh = (bool(drift) or source_changed or not isinstance(previous_review.get("hashes"), dict))
+            review_needs_refresh = (bool(drift) or source_changed
+                                    or previous_review.get("model") != self.review_runtime.model
+                                    or not isinstance(previous_review.get("hashes"), dict))
             current = "verify"
             if (self.index.state("verify") != "completed" or drift or source_changed
                     or (prior is None and (review_needs_refresh or self.index.state("review") != "completed"))):

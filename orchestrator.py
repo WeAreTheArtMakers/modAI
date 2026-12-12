@@ -4,10 +4,12 @@ import argparse
 import hashlib
 import getpass
 import json
+import httpx
 import os
 import re
 import select
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -24,7 +26,7 @@ from typing import Any, Callable
 from config import DEFAULT_CONFIG, ROOT, Settings, load_settings
 from contracts import artifact_fingerprints, evaluate_artifact_contract, infer_artifact_contract
 from evidence_cache import EvidenceCache
-from model_advisor import recommendation as model_recommendation
+from model_advisor import detect_hardware, recommend_model, recommendation as model_recommendation
 from providers import CloudClient, contains_obvious_secret, save_api_key
 from roles import ENGLISH_TITLES, PLANNABLE_ROLES, RESERVED_ORCHESTRATION_ROLES, ROLES, role_prompt
 from runtime_context import get_workspace, set_internet_enabled, set_privacy_profile, set_workspace
@@ -37,19 +39,39 @@ from task_sources import reference_urls, fetch_reference
 from artifact_writer import decode_artifacts
 from modai import __version__ as HARNESS_VERSION
 from modai.core.harness import CodingHarness
+from modai.core.checkpoints import Checkpoints
 from modai.core.context import ContextManager
 from modai.core.session import SessionStore
+from modai.models.lmstudio import LMStudioClient, PREFIX as LM_PREFIX
+from modai.models.scores import score_lines, ranked_models, task_category
+from modai.core.project_history import TESTS, decisions, performance, project_memory
+from modai.core.graph import project_graph
+from modai.core.long_memory import LongMemory
+from modai.core.continuity import Continuity
+from modai.core.code_map import code_map
+from modai.core.reliability import report as reliability_report
+from modai.orchestration.task_queue import TaskQueue
+from modai.core.decisions import Decisions, distill
+from modai.orchestration.alternatives import compare
+from modai.core.budget import load_context, task_context
+from modai.core.conflicts import review as review_conflicts
+from modai.core.impact import simulate
+from modai.quality.shrink import reduce_failure
+from modai.quality.probes import ORACLES, compile_contract, challenge, run_cases
+from modai.quality.independent import snapshot as test_snapshot, finish_review
+from modai.core.work_plan import FILE, task_language, advance, work_plan, evidence as plan_evidence
+from modai.models.semantic import semantic_search
+from modai.models.capabilities import capabilities, project_choices
+from modai.orchestration.durable import continuation, export_patch, isolated_copy
+from modai.ui.live import observe
+from modai.models.residency import ModelSlot
+from modai.models.local import local_client, local_http, ollama_client
 from modai.models.ollama import OllamaRuntime
 from modai.security import redact, secure_atomic_text
 from modai.orchestration.router import TaskRouter
 from modai.orchestration.coordinator import AdaptiveOrchestra
 from modai.orchestration.scheduler import (LocalInferenceScheduler, ResourceSnapshot,
                                            effective_context, mac_resource_snapshot)
-
-try:
-    from ollama import Client
-except ImportError:
-    Client = None  # type: ignore[assignment,misc]
 
 
 PROMPTS = ROOT / "prompts"
@@ -370,16 +392,26 @@ class Orchestrator:
         set_workspace(workspace, create=True)
         set_internet_enabled(settings.internet_enabled)
         set_privacy_profile(settings.privacy_profile)
-        if client is None:
-            if Client is None:
-                raise RuntimeError("Ollama Python paketi yok. Önce ./setup.sh çalıştırın.")
-            client = Client(host=settings.host, trust_env=False,
-                            timeout=settings.model_timeout_seconds)
-            self._owns_client = True
-        else:
-            self._owns_client = False
+        self.explicit_model = False
+        self.low_memory = False
+        self.decompose = False
+        self.semantic = False
+        self.queue_bind = None
+        self.comparison_probes = None
+        self.accept_target = self.oracle = None
+        self.counterexamples = False
+        self.independent = False
+        self.protect_tests = False
+        self.adaptive = False
+        self.dynamic_context = False
+        self.candidate = None
+        self.comparison_deadline = None
+        self.isolate = False
+        self.autonomous = 0
+        self.deadline = None
+        self._owns_client = client is None
         self.settings = settings
-        self.client = client
+        self.client = local_client(settings, settings.model) if client is None else client
         self.cloud_client = (
             CloudClient(settings.cloud_provider, settings.cloud_model)
             if settings.cloud_enabled else None
@@ -487,7 +519,10 @@ class Orchestrator:
             f"{active_title} is working · {provider}",
         ))
         try:
-            response = self._local_stream(client, kwargs) if self.settings.stream_output and not use_cloud and isinstance(client, Client) else client.chat(**kwargs)
+            if self.settings.stream_output and not use_cloud and self._owns_client:
+                response = self._local_stream(client, kwargs)
+            else:
+                response = client.chat(**kwargs)
             input_tokens = int(_get(response, "prompt_eval_count", 0) or 0)
             output_tokens = int(_get(response, "eval_count", 0) or 0)
             with self._usage_lock:
@@ -617,6 +652,10 @@ class Orchestrator:
     def _friendly_error(self, exc: Exception) -> str:
         message = str(exc)
         lowered = message.lower()
+        if self.settings.model.startswith(LM_PREFIX):
+            if "connection" in lowered or "refused" in lowered:
+                return f"LM Studio sunucusuna bağlanılamadı ({self.settings.lmstudio_host})."
+            return redact(message)
         if "connection" in lowered or "refused" in lowered or "failed to connect" in lowered:
             return f"Ollama'ya bağlanılamadı ({self.settings.host}). `ollama serve` çalıştırın."
         if "not found" in lowered and "model" in lowered:
@@ -713,17 +752,22 @@ class Orchestrator:
                 calls = extract_tool_requests(content)
                 fallback_protocol = bool(calls)
             calls = calls[:calls_per_round]
+            if schemas and _get(response, 'done_reason', None) in {'length', 'max_tokens'}:
+                truncated_responses += 1
+                self.event('warn', self.t('Yanıt kesildi; daha küçük dosya yazma adımlarına bölünüyor', 'Response truncated; splitting into smaller file writes'))
+                if truncated_responses >= 2:
+                    raise RuntimeError('Repeated truncated tool response. Retry with a smaller change.')
+                retry_prompt = "Retry with one smaller, complete tool call for the current task."
+                if (role == "coder" and self._direct_task
+                        and "validate_static_site" in infer_artifact_contract(user_prompt, {})["checks"]):
+                    retry_prompt = ("Write a small complete index.html scaffold now (under 1000 tokens), "
+                                    "then styles.css and app.js in separate small calls if needed.")
+                messages.extend([
+                    {'role': 'assistant', 'content': 'Previous response was truncated. No complete tool call was applied.'},
+                    {'role': 'user', 'content': retry_prompt},
+                ])
+                continue
             if not calls:
-                if schemas and _get(response, 'done_reason', None) == 'length':
-                    truncated_responses += 1
-                    self.event('warn', self.t('Yanıt kesildi; daha küçük dosya yazma adımlarına bölünüyor', 'Response truncated; splitting into smaller file writes'))
-                    if truncated_responses >= 2:
-                        raise RuntimeError('Repeated truncated tool response. Split HTML/CSS/JS into smaller files; no incomplete write was applied.')
-                    messages.extend([
-                        {'role': 'assistant', 'content': 'Previous response was truncated. No complete tool call was applied.'},
-                        {'role': 'user', 'content': 'Write a small complete index.html scaffold now (under 1000 tokens), then styles.css and app.js in separate small calls if needed. Never repeat the oversized response.'},
-                    ])
-                    continue
                 if schemas and '"tool"' in content and round_index < tool_round_limit:
                     messages.extend([
                         {"role": "assistant", "content": content},
@@ -1169,14 +1213,11 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
         return self._continue(run_dir, state)
 
     def _harness_runtime(self, context_size: int | None = None) -> OllamaRuntime:
-        # Pass model_timeout_seconds to the underlying Ollama client so that
-        # the harness timeout aligns with the configured value instead of
-        # relying on the global Client timeout set at construction time.
-        timed_client = self.client
+        # Apply timeout edits made in the model settings menu.
         if self._owns_client:
-            self.client._client.timeout = self.settings.model_timeout_seconds
+            local_http(self.client).timeout = self.settings.model_timeout_seconds
         return OllamaRuntime(
-            timed_client, self.settings.model,
+            self.client, self.settings.model,
             options={
                 "num_ctx": context_size or self.settings.context_size,
                 "temperature": self.settings.temperature,
@@ -1194,6 +1235,18 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
     def _harness_event(self, run_dir: Path, state: dict[str, Any], event: Any) -> None:
         data = event.data
         material_change = False
+        activity = state.setdefault("activity", {})
+        if event.kind in {"model_started", "tool_started", "verification_finished", "context_usage",
+                          "memory_recall", "repair_started", "visual_review_started", "harness_started"}:
+            activity["event"] = event.kind
+            for key in ("total", "limit", "turn", "hits", "estimated_tokens", "budget"):
+                if key in data:
+                    activity[key] = data[key]
+            if event.kind == "tool_started":
+                activity["tool"] = data.get("name", "")
+            material_change = True
+        if event.kind == "memory_unavailable":
+            self.event("warn", str(data.get("error", "")))
         if event.kind == "harness_started":
             if state.get("mode") != "orchestra":
                 self.event('task_reset', '')
@@ -1218,6 +1271,9 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
         elif event.kind == "tool_finished":
             result = data.get("result", {})
             changed = bool(isinstance(result, dict) and result.get("changed"))
+            if state.get("work_plan") and data.get("ok") and data.get("name") in {"ls", "read", "find", "grep"}:
+                advance(state["work_plan"], state.get("changed_paths", []), inspected=True)
+                material_change = True
             suffix = self.t(" · dosya değişti", " · file changed") if changed else ""
             if changed:
                 material_change = True
@@ -1225,6 +1281,7 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
                 changed_paths = state.setdefault("changed_paths", [])
                 if path not in changed_paths:
                     changed_paths.append(path)
+                advance(state.get("work_plan"), changed_paths, inspected=True)
                 self.event("ok", self.t(
                     f"FILES {len(changed_paths)} · {path} güncellendi",
                     f"FILES {len(changed_paths)} · {path} changed",
@@ -1271,6 +1328,21 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
             checks = " · ".join(f"{item['name']} {item['verdict']}" for item in data.get("checks", []))
             self.event("ok" if verdict == "PASS" else "warn", f"GATES {checks}")
             state["verification"] = data
+            plan_evidence(state.get("work_plan"), state.get("changed_paths", []), data, state.get("impact_preview"))
+            for check in data.get("checks", []):
+                if check["name"] == "acceptance" and check.get("details", {}).get("reduced_failure"):
+                    state["reduced_failure"] = check["details"]["reduced_failure"]
+            advance(state.get("work_plan"), state.get("changed_paths", []), verdict=verdict)
+            failures = [c for c in data.get("checks", []) if c.get("name") in TESTS and c.get("verdict") == "FAIL"]
+            if state.get("long_memory") and failures:
+                state["failed_suites"] = [c["name"] for c in failures]
+                state["last_failure"] = redact(" ".join(f"{c['name']} {str(c.get('errors', []))[-280:]}" for c in failures))[:320]
+                state["repair_examples"] = {}
+                if self._active_harness:
+                    self._active_harness.coding_tools.repair_examples = state["repair_examples"]
+            for check in data.get("checks", []):
+                for warning in check.get("details", {}).get("warnings", [])[:3]:
+                    self.event("warn", str(warning)[:240])
             errors = [e for check in data.get('checks', []) for e in check.get('errors', [])]
             if errors:
                 self.event('warn', ' · '.join(str(e) for e in errors[:3])[:400])
@@ -1284,6 +1356,7 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
         elif event.kind == 'skill_error':
             self.event('error', f"SKILL {data.get('name')}: {data.get('error')}")
         elif event.kind == 'context_usage':
+            state["peak_context"] = max(state.get("peak_context", 0), data["total"])
             self.event('detail', f"CTX {data['total']:,}/{data['limit']:,} · SKILLS {data['skills']:,} · TOOLS {data['tools']:,} · CHAT {data['chat']:,}")
         elif event.kind == 'visual_review_started':
             self.event('activity_start', self.t('Yerel görsel kalite incelemesi', 'Local visual quality review'))
@@ -1324,7 +1397,8 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
     def _run_harness_task(self, task: str, write_allowed: bool | None, allow_cloud: bool) -> str:
         permission_source = "inferred" if write_allowed is None else "explicit"
         allowed = self._infer_write_allowed(task) if write_allowed is None else bool(write_allowed)
-        route = TaskRouter().route(task, self.settings.harness_mode)
+        plan = self._model_plan(task, allowed)
+        route = TaskRouter().route(task, "orchestra" if plan["review"] else self.settings.harness_mode)
         if get_workspace().resolve() == Path.home().resolve():
             self.event("warn", self.t(
                 "Çalışma klasörü ev dizininiz; kapsamı dar bir proje klasörü seçmeniz önerilir",
@@ -1333,6 +1407,24 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
         run_dir = RUNS / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         run_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
         state = self._new_harness_state(task, allowed, permission_source, allow_cloud, route)
+        state["offline"] = not self.settings.internet_enabled
+        state["long_memory"] = self.settings.long_memory
+        state["dynamic_load"] = self.settings.dynamic_load
+        state["auto_rollback"] = self.settings.auto_rollback
+        state["model_plan"] = plan
+        if self.decompose or self.autonomous or self.low_memory:
+            state["work_plan"] = work_plan(task, get_workspace(), allowed, self.settings.privacy_profile)
+        state["semantic"] = self.semantic
+        state["isolated"] = self.isolate
+        if self.candidate and self.comparison_probes:
+            state["probes"] = self.comparison_probes
+        elif self.accept_target:
+            state["probes"] = compile_contract(get_workspace(), self.accept_target, task,
+                                               self.settings.privacy_profile, self.oracle, self.counterexamples)
+        if self.candidate:
+            state["strategy"] = self.candidate
+            self.candidate_folder = run_dir
+        state["model"] = plan["primary"]
         if self.settings.internet_enabled:
             for url in reference_urls(task):
                 try:
@@ -1343,6 +1435,8 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
                     state["task_sources"].append({"url": url, "ok": False, "error": str(exc)})
                     self.event("warn", self.t(f"Görev kaynağı okunamadı: {url}", f"Task reference failed: {url}"))
         self._save_state(run_dir, state)
+        if self.queue_bind:
+            self.queue_bind(run_dir)
         self.event("detail", f"ROUTE {route.mode} · {route.reason}")
         return self._execute_harness(run_dir, state, resume=False)
 
@@ -1351,14 +1445,210 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
             state["write_allowed"] = bool(write_allowed)
             state["write_permission_source"] = "explicit"
         self.change_workspace(state["workspace"])
-        state["status"], state["phase"], state["model"] = "running", "execute", self.settings.model
+        state.update(status="running", phase="execute")
+        if self.explicit_model or "model_plan" not in state:
+            if self.settings.model == state.get("model_plan", {}).get("review"):
+                raise ValueError("Review requires a different local model")
+            state["model"] = self.settings.model
         self.event("ok", self.t("Kalıcı kod oturumu sürdürülüyor", "Resuming persistent coding session") + f": {run_dir.name}")
         return self._execute_harness(run_dir, state, resume=True)
 
+    def _model_plan(self, task: str, allowed: bool, *, quiet=False) -> dict:
+        category = task_category(task)
+        language = task_language(task)
+        review = self.settings.review_model.strip() if allowed else ""
+        fallback = self.settings.fallback_model.strip()
+        primary = self.settings.model
+        evidence, model_scope = {}, {}
+        if self.settings.dynamic_load and not self.settings.auto_model and not primary.startswith(LM_PREFIX):
+            raise ValueError("Select an LM Studio model for dynamic loading, e.g. --model lmstudio:google/gemma-4-e2b")
+        if self.settings.auto_model or review or fallback:
+            try:
+                available = self.model_names()
+            except RuntimeError:
+                if review or fallback:
+                    raise
+                available = []
+            if self.settings.dynamic_load:
+                available = [m for m in available if m.startswith(LM_PREFIX)]
+            for candidate in (review, fallback):
+                if candidate and candidate not in available:
+                    raise ValueError(f"Unknown local model {candidate}. See modai --list-models")
+            if self.settings.auto_model:
+                evidence, model_scope = project_choices(get_workspace(), RUNS, category, language, FILE.findall(task))
+                ranked = ranked_models([m for m in available if m not in (review, fallback)], category, evidence)
+                if ranked:
+                    primary = ranked[0]
+                    if not fallback and len(ranked) > 1:
+                        fallback = ranked[1]
+                if not quiet:
+                    self.event("score", f"AUTO · {category} · {primary}" +
+                           ("" if ranked else self.t(" · uygun ölçüm yok", " · no matching score")))
+        if self.settings.dynamic_load and not primary.startswith(LM_PREFIX):
+            raise ValueError("No matching LM Studio benchmark. Select an installed model with --model lmstudio:MODEL")
+        if review and review in (primary, fallback):
+            raise ValueError("Review requires a different local model from both coders")
+        if primary == fallback:
+            raise ValueError("Fallback model must differ from the primary model")
+        return {"primary": primary, "fallback": fallback, "review": review,
+                "category": category, "language": language, "switched": False,
+                "project_scope": model_scope,
+                "project_results": {m: [sum(rows), len(rows)] for m, rows in evidence.items()}}
+
     def _execute_harness(self, run_dir: Path, state: dict[str, Any], resume: bool) -> str:
+        plan = state.get("model_plan", {})
+        original = self.settings.model
+        source = get_workspace()
+        if self.isolate and resume and not state.get("isolated"):
+            raise ValueError("Isolation needs a fresh run. Cannot move an existing session into a Git copy.")
+        for attr in ("independent", "protect_tests", "adaptive", "dynamic_context"):
+            if getattr(self, attr):
+                state[attr] = True
+        if self.autonomous:
+            state["cycles_left"] = self.autonomous
+            state["offline"], state["cloud_allowed"] = True, False
+        else:
+            state["cycles_left"] = 0
+        if self.decompose and not state.get("work_plan"):
+            state["work_plan"] = work_plan(state["task"], source, state.get("write_allowed"), self.settings.privacy_profile)
+        if state.get("work_plan") and "impact_preview" not in state:
+            targets = [s["target"] for s in state["work_plan"] if s.get("target")]
+            if targets:
+                try:
+                    state["impact_preview"] = simulate(source, targets, self.settings.privacy_profile)
+                except ValueError as exc:
+                    self.event("warn", str(exc))
+        if self.semantic:
+            state["semantic"] = True
+        if self.low_memory:
+            state["low_memory"] = True
+        if state.get("low_memory"):
+            state["context_cap"] = min(self.settings.context_size, state.get("context_cap", 8192))
+        if not self.settings.internet_enabled or state.get("low_memory"):
+            state["offline"] = True
+            state["cloud_allowed"] = False
+        if self.settings.long_memory:
+            state["long_memory"] = True
+        if self.settings.auto_rollback:
+            state["auto_rollback"] = True
+        if self.settings.dynamic_load:
+            state["dynamic_load"] = True
+        slot = None
+        started = time.monotonic()
+        self.deadline = self.comparison_deadline or (
+            started + self.settings.max_hours * 3600 if self.autonomous else None)
+        try:
+            if state.get("isolated"):
+                self.change_workspace(isolated_copy(source, run_dir, state))
+                self._save_state(run_dir, state)
+                self.event("score", f"ISOLATED · {get_workspace()}")
+            if state.get("protect_tests") and "test_baseline" not in state:
+                state["test_baseline"] = test_snapshot(get_workspace(), self.settings.privacy_profile)
+                self._save_state(run_dir, state)
+            if state.get("dynamic_load"):
+                if any(m and not m.startswith(LM_PREFIX) for m in
+                       (state["model"], plan.get("review"), plan.get("fallback"))):
+                    raise ValueError("Dynamic loading requires LM Studio for every selected model")
+                slot = ModelSlot(self.settings.lmstudio_host, self.settings.model_timeout_seconds, self.event)
+            while True:
+                if self.settings.model != state["model"]:
+                    self.select_model(state["model"])
+                answer = self._execute_attempt(run_dir, state, resume, slot)
+                retry = continuation(state, get_workspace(), self.deadline)
+                if retry:
+                    state["cycles_left"] -= 1
+                    state["cycles_used"] = state.get("cycles_used", 0) + 1
+                    state.update(status="running", phase="cooldown" if retry == "pressure" else "execute")
+                    self._save_state(run_dir, state)
+                    self.event("score", f"CONTINUE · {retry} · {state['cycles_left']}")
+                    if retry == "pressure":
+                        if slot:
+                            slot.close()
+                            self.client.instance = None
+                        time.sleep(min(20, max(0, self.deadline - time.monotonic())))
+                    resume = True
+                    continue
+                reason = state.get("metrics", {}).get("handoff_reason")
+                checks = state.get("verification", {}).get("checks", [])
+                if (state["status"] != "needs_attention" or not reason or not plan.get("fallback")
+                        or state.get("metrics", {}).get("orchestra_stages", {}).get("code") == "completed"
+                        or plan["switched"] or state["model"] == plan["fallback"]
+                        or any(c["name"] == "project_commands" and c["verdict"] == "FAIL" for c in checks)):
+                    if (state.get("auto_rollback") and state.get("write_allowed")
+                            and state["status"] == "needs_attention"
+                            and state.get("verification", {}).get("verdict") == "FAIL"):
+                        answer = self._rollback_failed(run_dir, state, answer)
+                        advance(state.get("work_plan"), state["changed_paths"])
+                    if state.get("isolated"):
+                        patch = export_patch(get_workspace(), run_dir, state, self.settings.privacy_profile)
+                        answer += "\n" + (f"PATCH · {patch}" if patch else f"ISOLATED · {get_workspace()}")
+                        state["final"] = answer
+                    return answer
+                # Persist the single handoff before starting the second model, including across resume.
+                plan.update(switched=True, reason=reason)
+                state.update(status="running", phase="execute", model=plan["fallback"], metrics={})
+                self._save_state(run_dir, state)
+                self.event("warn", f"FALLBACK · {reason} · {state['model']}")
+                resume = True
+        except KeyboardInterrupt:
+            state.update(status="paused", phase="interrupted")
+            raise
+        except (OSError, ValueError, RuntimeError, httpx.HTTPError) as exc:
+            self._last_harness_status = "needs_attention"
+            state.update(status="needs_attention", phase="needs_attention", final=redact(str(exc)))
+            raise
+        finally:
+            self.deadline = None
+            if state.get("isolated"):
+                self.change_workspace(source)
+            if slot:
+                slot.close()
+                if isinstance(self.client, LMStudioClient):
+                    self.client.instance = None
+            state["elapsed_seconds"] = round(state.get("elapsed_seconds", 0) + time.monotonic() - started, 3)
+            if self.settings.model != original:
+                self.select_model(original)
+            self._save_state(run_dir, state)
+
+    def _rollback_failed(self, run_dir, state, answer):
+        try:
+            journal = Checkpoints(get_workspace(), run_dir, self.settings.privacy_profile)
+            paths = journal.restore()
+            if not paths:
+                return answer
+            state["changed_paths"] = journal.data["verified"]
+            state.pop("repair_examples", None)
+            state["rollback"] = {"restored": paths, "failed_checks": state["verification"]}
+            state["verification"] = {"verdict": "MISSING", "checks": [],
+                                     "sequence": state["verification"].get("sequence", 0)}
+            note = "ROLLBACK · " + ", ".join(paths)
+            SessionStore(run_dir).append_message({"role": "user", "content": (
+                "ROLLBACK after failed validation. Reinspect current files before editing. "
+                "These unverified changes were reverted: " + ", ".join(paths)[:1200])})
+        except (OSError, ValueError) as exc:
+            note = f"ROLLBACK · {exc}"
+            state["rollback"] = {"error": str(exc)}
+        self.event("warn", note)
+        state["final"] = answer + "\n" + note
+        return state["final"]
+
+    def _execute_attempt(self, run_dir: Path, state: dict[str, Any], resume: bool, slot: ModelSlot | None = None) -> str:
+        network_enabled = self.settings.internet_enabled and not state.get("offline")
         orchestra = state.get("mode") == "orchestra"
-        snapshot = self.resource_probe() if orchestra else None
-        context_size = self.settings.context_size
+        adaptive = state.get("adaptive") or state.get("low_memory") or state.get("dynamic_context")
+        snapshot = self.resource_probe() if orchestra or adaptive else None
+        loaded_context = None
+        context_size = min(self.settings.context_size, state.get("context_cap", self.settings.context_size))
+        if isinstance(self.client, LMStudioClient):
+            try:
+                loaded_context = self.client.show(self.settings.model).get("context")
+            except RuntimeError as exc:
+                state.update(status="needs_attention", phase="needs_attention", final=str(exc), metrics={})
+                self._last_harness_status = "needs_attention"
+                self._save_state(run_dir, state)
+                return str(exc)
+            if loaded_context:
+                context_size = min(context_size, loaded_context)
         if orchestra and snapshot is not None:
             context_size, warning = effective_context(
                 context_size, self.settings.orchestra_resource_profile, snapshot)
@@ -1371,12 +1661,30 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
             self.event("score", f"MODEL {self.settings.model} · CTX {context_size} · LOCAL 1")
             if warning:
                 self.event("warn", warning)
+        if adaptive:
+            context_size = load_context(context_size, snapshot)
+        if state.get("dynamic_context"):
+            context_size = task_context(context_size, snapshot, write=state.get("write_allowed", False),
+                                        files=len(set(FILE.findall(state["task"]))), task_chars=len(state["task"]),
+                                        previous=state.get("peak_context", 0), review=orchestra or state.get("independent"))
+            state["context_budget"] = dict(selected=context_size, loaded=loaded_context,
+                                           free_percent=snapshot.free_percent)
+            self.event("score", f"CONTEXT · {context_size} · loaded {loaded_context or 'auto'}")
         local_runtime = self._harness_runtime(context_size)
-        runtime = (LocalInferenceScheduler(local_runtime, wait_timeout=self.settings.model_timeout_seconds,
-                                           probe=self.resource_probe)
-                   if orchestra else local_runtime)
+        if state.get("low_memory"):
+            local_runtime.options["num_predict"] = min(2048, self.settings.model_max_output_tokens)
+
+        def scheduled(model_runtime):
+            prepare = None
+            if slot:
+                def prepare():
+                    slot.activate(model_runtime.client, model_runtime.model, context_size)
+            return LocalInferenceScheduler(model_runtime, wait_timeout=self.settings.model_timeout_seconds,
+                                           probe=self.resource_probe, prepare=prepare)
+
+        runtime = scheduled(local_runtime) if orchestra or slot or self.autonomous or adaptive else local_runtime
         delegate_runtime = runtime
-        if state.get("cloud_allowed") and self.cloud_client is not None:
+        if network_enabled and state.get("cloud_allowed") and self.cloud_client is not None:
             delegate_runtime = OllamaRuntime(
                 self.cloud_client, self.settings.cloud_model,
                 options={"temperature": self.settings.temperature, "num_predict": 1600},
@@ -1401,36 +1709,157 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
             forced_skills=getattr(self, 'forced_skills', []),
             delegate_enabled=state.get("mode") == "orchestra",
             delegate_runtime=delegate_runtime,
-            network_enabled=self.settings.internet_enabled,
+            network_enabled=network_enabled,
             reference_context="\n\n".join(str(item.get("content", "")) for item in state.get("task_sources", []) if item.get("ok")),
             event=lambda item: self._harness_event(run_dir, state, item),
         )
+        harness.probes = state.get("probes")
+        harness.independent = bool(state.get("independent") and state.get("write_allowed"))
+        harness.coding_tools.protected = state.get("test_baseline")
+        if adaptive:
+            harness.adaptive_probe = self.resource_probe
+            harness.output_ceiling = local_runtime.options["num_predict"]
+        if state.get("auto_rollback") and state.get("write_allowed"):
+            harness.coding_tools.checkpoints = Checkpoints(get_workspace(), run_dir, self.settings.privacy_profile)
+        if not resume or not harness.session.path.exists():
+            harness.project_memory = project_memory(Path(state["workspace"]), RUNS, self.settings.privacy_profile)
+            graph = project_graph(get_workspace(), state["task"], self.settings.privacy_profile, limit=3)
+            if graph["matches"]:
+                harness.project_memory = (harness.project_memory[:950] + "\nLocal imports and definitions:\n"
+                                          + json.dumps(graph["matches"], ensure_ascii=False)[:800])
+        if state.get("long_memory"):
+            try:
+                harness.archive = LongMemory(Path(state["workspace"]), self.settings.privacy_profile)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                self.event("warn", str(exc))
+        harness.work_plan = state.get("work_plan", [])
+        harness.deadline = self.deadline
+        if harness.archive:
+            try:
+                book = Continuity(harness.archive, Path(state["workspace"]), self.settings.privacy_profile)
+                harness.coding_tools.experience = book
+                state["decision_rules"] = Decisions(book).recall(state["task"], get_workspace())
+                harness.current_rules = state["decision_rules"]
+                if state.get("last_failure"):
+                    harness.coding_tools.repair_examples = state.setdefault("repair_examples", {})
+                if not resume or not harness.session.path.exists():
+                    summary = distill(book)
+                    trust = reliability_report(book, state["task"], get_workspace())
+                    knowledge = book.knowledge(state["task"], summary, trust)
+                    state["related_failures"] = [c["symptom"] for c in trust["clusters"] if c["count"] > 1][:3]
+                    state["memory_conflicts"] = len(summary["conflicts"])
+                    if state.get("semantic"):
+                        try:
+                            hits = semantic_search(self.settings, state["task"], book.documents(summary), self.event, slot)
+                            state["semantic_hits"] = len(hits)
+                            if hits:
+                                knowledge["semantic"] = [h["text"] for h in hits]
+                        except (OSError, RuntimeError, ValueError, httpx.HTTPError, KeyError, TypeError) as exc:
+                            self.event("warn", f"Semantic search unavailable, using local history: {redact(str(exc))[:160]}")
+                    hints = ["decision · " + r for r in state["decision_rules"][:3]]
+                    if state["related_failures"]:
+                        hints.append("Recurring failures · " + ", ".join(state["related_failures"])[:200])
+                    if summary["conflicts"]:
+                        hints.append("Conflicting settings omitted. Check current source: " +
+                                     ", ".join(v["field"] for v in summary["conflicts"][:4]))
+                    for kind in ("semantic", "lessons", "module", "architecture", "project", "failures"):
+                        if knowledge.get(kind):
+                            hints.append(kind + " · " + knowledge[kind][0][:300])
+                    if hints:
+                        harness.project_memory = "\n".join(hints)[:1050] + "\n" + harness.project_memory[:740]
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                self.event("warn", str(exc))
+        if state.get("impact_preview"):
+            impact = state["impact_preview"]
+            harness.project_memory = ("Static impact estimate · " + json.dumps(
+                {"tests": impact["tests"][:4], "dependents": impact["direct"][:3]})[:360]
+                + "\n" + harness.project_memory)
+        if state.get("strategy"):
+            harness.project_memory = "Suggested approach: " + state["strategy"] + "\n" + harness.project_memory
         harness.coding_tools.mutated_paths.update(state.get("changed_paths", []))
         if resume:
             harness.usage.update({k: int(state.get('usage', {}).get(k, 0)) for k in harness.usage})
             harness.verifier.sequence = int(state.get('verification', {}).get('sequence', 0))
         self._active_harness = harness
+        review_client = None
+        review_runtime = None
         try:
+            if harness.probes and "initial_acceptance" not in state:
+                if not harness.allow_project_commands:
+                    raise ValueError("Acceptance requires project command permission")
+                state["phase"] = "acceptance"
+                self._save_state(run_dir, state)
+                if harness.probes["discover"]:
+                    self.event("score", "COUNTEREXAMPLES · " + state["model"])
+                    challenge(runtime, harness.probes, get_workspace(), self.settings.privacy_profile,
+                              harness._record_usage)
+                if self.candidate:
+                    self.comparison_probes = harness.probes
+                initial = run_cases(get_workspace(), harness.probes, self.settings.privacy_profile, True)
+                state["phase"] = "execute"
+                state["initial_acceptance"] = {"verdict": initial.verdict, "errors": initial.errors,
+                                               "details": initial.details}
+                if initial.details.get("failures") and harness.probes.get("oracle"):
+                    reduced = reduce_failure(get_workspace(), harness.probes, initial, self.settings.privacy_profile,
+                                             harness.allow_project_commands)
+                    if reduced:
+                        state["reduced_failure"] = reduced
+                        self.event("score", "REPRO · " + reduced["error"][:200])
+                if initial.details.get("failures") and harness.coding_tools.experience:
+                    state.update(failed_suites=["acceptance"], last_failure=redact(
+                        "acceptance " + " ".join(initial.errors))[:320], repair_examples={})
+                    harness.coding_tools.repair_examples = state["repair_examples"]
+                secure_atomic_text(run_dir / "acceptance.json", json.dumps(harness.probes, indent=2))
+                self._save_state(run_dir, state)
+                self.event("score", f"ACCEPTANCE · {initial.verdict} · {len(harness.probes['cases'])}")
+            if harness.probes:
+                harness._reduced_once = bool(state.get("reduced_failure"))
+                examples = state["initial_acceptance"]["errors"][:2]
+                if state.get("reduced_failure"):
+                    small = state["reduced_failure"]
+                    examples.insert(0, f"{small['error']} · observed line {small['line']} {small['excerpt']}")
+                harness.project_memory = ("Acceptance target " + harness.probes["target"] + " · " +
+                    str(harness.probes["oracle"] or "explicit examples") + " · initial failures " +
+                    str(examples)[:380] + "\n" + harness.project_memory)
             if orchestra:
+                review_model = state.get("model_plan", {}).get("review")
+                if review_model:
+                    review_client = local_client(self.settings, review_model)
+                    reviewer = OllamaRuntime(review_client, review_model, stream=False,
+                                             keep_alive=self.settings.keep_alive,
+                                             options={"temperature": 0, "num_ctx": context_size,
+                                                      "think": False, "num_predict": 1400})
+                    review_runtime = scheduled(reviewer)
+                    self.event("score", f"REVIEW MODEL · {review_model}")
                 coordinator = AdaptiveOrchestra(
                     harness, runtime, delegate_runtime, task=str(state["task"]),
                     workspace=get_workspace(), run_dir=run_dir, state=state,
-                    network_enabled=self.settings.internet_enabled,
+                    network_enabled=network_enabled,
                     privacy_profile=self.settings.privacy_profile,
                     progress=lambda label, detail: self.event("score", f"{label} · {detail}"),
-                    persist=lambda: self._save_state(run_dir, state),
+                    persist=lambda: self._save_state(run_dir, state), review_runtime=review_runtime,
                 )
                 result = coordinator.run(resume=resume)
             else:
                 result = harness.run(resume=resume)
+                if (slot or self.autonomous or adaptive) and runtime.paused_reason:
+                    result.status, result.final = "paused", runtime.paused_reason
+            if harness.independent and result.status == "completed":
+                self.event("score", "INDEPENDENT REVIEW · " + state["model"])
+                state["phase"] = "independent_review"
+                self._save_state(run_dir, state)
+                finish_review(harness, result, state.get("decision_rules", []))
         except KeyboardInterrupt:
             state.update({"status": "paused", "phase": "interrupted",
                           "changed_paths": sorted(harness.coding_tools.mutated_paths),
                           "usage": dict(harness.usage),
                           "updated_at": datetime.now().isoformat(timespec="seconds")})
             self._save_state(run_dir, state)
-            self._active_harness = None
             raise
+        finally:
+            if review_client is not None:
+                local_http(review_client).close()
+            self._active_harness = None
         paused_for_cloud = bool(state.pop("cloud_budget_pause", False))
         if paused_for_cloud:
             result.status = "paused"
@@ -1445,9 +1874,20 @@ gereken güvenli test komutlarını içermeli; tahminî dosya adı veya shell me
                       "verification": result.verification, "final": result.final,
                       "turns": result.turns, "metrics": result.metrics,
                       "updated_at": datetime.now().isoformat(timespec="seconds")})
+        if state.get("dynamic_context") and result.status == "paused" and "Context budget exhausted" in result.final:
+            state["peak_context"] = max(state.get("peak_context", 0), context_size)
+        if result.status == "completed":
+            advance(state.get("work_plan"), result.changed_paths, verdict=result.verification.get("verdict"))
+        plan_evidence(state.get("work_plan"), result.changed_paths, result.verification, state.get("impact_preview"))
         self._save_state(run_dir, state)
+        if harness.archive:
+            try:
+                if harness.coding_tools.experience:
+                    harness.coding_tools.experience.record(run_dir.name, state, get_workspace())
+                harness.archive.sync(run_dir, result.status == "completed" and result.verification.get("verdict") == "PASS")
+            except (OSError, sqlite3.Error) as exc:
+                self.event("warn", str(exc))
         self._last_harness_status = result.status
-        self._active_harness = None
         return result.final
 
     def _continue(self, run_dir: Path, state: dict[str, Any]) -> str:
@@ -2573,16 +3013,55 @@ varsa söylenebilir. Salt-okunur görevde değişiklik önerisini tamamlanmayan 
         store.append({"type": "compaction", "messages": after, "original_count": len(before)})
         return {"before": len(before), "after": len(after)}
 
+    def select_model(self, name: str) -> None:
+        name = name.strip()
+        if not name:
+            raise ValueError("Model kimliği boş olamaz.")
+        if self._owns_client:
+            candidate = local_client(self.settings, name)
+            local_http(self.client).close()
+            self.client = candidate
+        self.settings.model = name
+        self.native_tools = True
+
     def model_names(self) -> list[str]:
-        try:
-            response = self.client.list()
-        except Exception as exc:
-            raise RuntimeError(self._friendly_error(exc)) from exc
-        return [
-            str(_get(model, "model", None) or _get(model, "name", ""))
-            for model in (_get(response, "models", []) or [])
-            if _get(model, "model", None) or _get(model, "name", None)
-        ]
+        return [name for name, _ in self.model_choices()]
+
+    def model_choices(self) -> list[tuple[str, str]]:
+        rows = []
+        errors = []
+        for backend in ("LM Studio", "Ollama"):
+            borrowed = not self._owns_client and (
+                self.settings.model.startswith(LM_PREFIX) == (backend == "LM Studio"))
+            client = None
+            try:
+                if borrowed:
+                    client = self.client
+                elif backend == "LM Studio":
+                    client = LMStudioClient(self.settings.lmstudio_host, timeout=3)
+                else:
+                    client = ollama_client(self.settings, timeout=3)
+                for model in _get(client.list(), "models", []):
+                    name = _get(model, "model") or _get(model, "name")
+                    if not name:
+                        continue
+                    detail = backend
+                    if backend == "LM Studio":
+                        detail += " · " + (self.t("bellekte", "loaded") if model["loaded"]
+                                            else self.t("diskte", "downloaded"))
+                        if model.get("context"):
+                            detail += f" · ctx {model['context']}"
+                    rows.append((name, detail))
+            except Exception as exc:
+                errors.append(f"{backend}: {redact(str(exc))}")
+            finally:
+                if client is not None and not borrowed:
+                    local_http(client).close()
+        if not rows and errors:
+            raise RuntimeError("\n".join(errors))
+        for error in errors:
+            self.event("warn", error)
+        return rows
 
 
 HELP_TR = """Komutlar:
@@ -2593,6 +3072,21 @@ HELP_TR = """Komutlar:
   /menu                    Ok tuşlu ana sayfaya dön
   /agents                  Uzman ajan kataloğu
   /models                  Kurulu modeller
+  /performance             Projenin başarı, süre ve token özeti
+  /remember KARAR          Yerel proje kararı ekle
+  /memory                  Proje belleğini göster
+  /recall SORGU            Uzun süreli bellekte ara
+  /trust-memory [SORGU]    Test kanıtları ve bellek puanları
+  /causes [SORGU]          Hata bağlantıları
+  /queue                   Görev kuyruğu
+  /code-map SORGU          İşleve göre kod araması
+  /impact ANAHTAR          Karar bağımlılıkları ve etkilenen testler
+  /distill                 Bellek özeti ve çelişkili ayarlar
+  /knowledge [SORGU]       Kararlar, hatalar ve onarımlar
+  /plan GÖREV              Görev adımlarını göster
+  /capabilities            Model yetenek tablosu
+  /graph [DOSYA]           Yerel bağımlılıkları göster
+  /live [KOŞU_ID]          Ajanın ilerlemesini izle
   /recommend-model         Bu donanım için yerel model önerisi
   /model MODEL             Bu oturumun modelini değiştir
   /workspace PATH          Çalışma klasörünü değiştir
@@ -2622,6 +3116,21 @@ HELP_EN = """Commands:
   /menu                    Return to the arrow-key home screen
   /agents                  Specialist agent catalog
   /models                  Installed local models
+  /performance             Project outcomes, timings and tokens
+  /remember DECISION       Save a local project decision
+  /memory                  Show project memory
+  /recall QUERY            Search long-term memory
+  /trust-memory [QUERY]    Memory scores and test evidence
+  /causes [QUERY]          Failure clusters
+  /queue                   Persistent task queue
+  /code-map QUERY          Search code by intent
+  /impact KEY              Decision dependencies and affected tests
+  /distill                 Consolidated memory and conflicting settings
+  /knowledge [QUERY]       Decisions, failures and repairs
+  /plan TASK               Preview work items
+  /capabilities            Model outcomes by language
+  /graph [FILE]            Inspect local dependencies
+  /live [RUN_ID]           Observe agent progress
   /recommend-model         Recommend a local model for this hardware
   /model MODEL             Change the model for this session
   /workspace PATH          Change working directory
@@ -2690,6 +3199,12 @@ def set_orchestration_value(orchestrator: Orchestrator, name: str, raw_value: st
     orchestrator.settings.validate()
 
 
+def save_model_settings(updates: dict[str, Any]) -> None:
+    data = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8")) if DEFAULT_CONFIG.exists() else {}
+    data.update(updates)
+    secure_atomic_text(DEFAULT_CONFIG, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
 def edit_model_parameters(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashboard) -> None:
     dashboard.clear()
     print(ui.style("\n" + ui.t("MODEL PARAMETRELERİ", "MODEL PARAMETERS"), "bold", "cyan"))
@@ -2722,32 +3237,24 @@ def edit_model_parameters(orchestrator: Orchestrator, ui: TerminalUI, dashboard:
         raw = input(f"model_max_output [{orchestrator.settings.model_max_output_tokens}] (256–8192) › ").strip()
         if raw:
             set_orchestration_value(orchestrator, "model_max_output", raw)
-        raw = input(f"keep_alive [{orchestrator.settings.keep_alive}] (e.g. 5m, 30m, -1) › ").strip()
-        if raw:
-            if not re.fullmatch(r"-1|0|\d+(?:\.\d+)?(?:ms|s|m|h)", raw):
-                raise ValueError("keep_alive example: 5m, 30m, 1h or -1")
-            orchestrator.settings.keep_alive = raw
-        raw = input(f"think [{'on' if orchestrator.settings.think else 'off'}] (on/off) › ").strip().lower()
-        if raw:
-            if raw not in {"on", "off", "true", "false", "1", "0"}:
-                raise ValueError("think: on or off")
-            orchestrator.settings.think = raw in {"on", "true", "1"}
+        if orchestrator.settings.model.startswith(LM_PREFIX):
+            print(ui.t("Bellekte tutma süresi ve düşünme modu LM Studio üzerinden yönetilir.",
+                       "Set idle TTL and reasoning mode in LM Studio."))
+        else:
+            raw = input(f"keep_alive [{orchestrator.settings.keep_alive}] (e.g. 5m, 30m, -1) › ").strip()
+            if raw:
+                if not re.fullmatch(r"-1|0|\d+(?:\.\d+)?(?:ms|s|m|h)", raw):
+                    raise ValueError("keep_alive example: 5m, 30m, 1h or -1")
+                orchestrator.settings.keep_alive = raw
+            raw = input(f"think [{'on' if orchestrator.settings.think else 'off'}] (on/off) › ").strip().lower()
+            if raw:
+                if raw not in {"on", "off", "true", "false", "1", "0"}:
+                    raise ValueError("think: on or off")
+                orchestrator.settings.think = raw in {"on", "true", "1"}
         orchestrator.settings.validate()
-        save = input(ui.t("Model parametrelerini config.json içine kaydet? [e/H] › ", "Save model parameters to config.json? [y/N] › ")).strip().lower()
+        save = input(ui.t("Model seçimini ve parametrelerini config.json içine kaydet? [e/H] › ", "Save the selected model and parameters to config.json? [y/N] › ")).strip().lower()
         if save in {"e", "evet", "y", "yes"}:
-            data = json.loads(DEFAULT_CONFIG.read_text(encoding="utf-8")) if DEFAULT_CONFIG.exists() else {}
-            data.update({
-                "context_size": orchestrator.settings.context_size,
-                "temperature": orchestrator.settings.temperature,
-                "keep_alive": orchestrator.settings.keep_alive,
-                "think": orchestrator.settings.think,
-                "model_timeout_seconds": orchestrator.settings.model_timeout_seconds,
-                "model_retries": orchestrator.settings.model_retries,
-                "model_max_output_tokens": orchestrator.settings.model_max_output_tokens,
-            })
-            temporary = DEFAULT_CONFIG.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            temporary.replace(DEFAULT_CONFIG)
+            save_model_settings({name: getattr(orchestrator.settings, name) for name in ("model", *original)})
         ui.event("ok", ui.t("Model parametreleri uygulandı", "Model parameters applied"))
     except (ValueError, KeyboardInterrupt) as exc:
         for name, value in original.items():
@@ -2893,7 +3400,7 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
                 orchestrator.forced_skills = list(dict.fromkeys(getattr(orchestrator, 'forced_skills', []) + [name]))[-3:]
                 ui.event('score', f'SKILL {name}')
                 if ':' in command and value.strip():
-                    ui.final(orchestrator.run_task(value.strip()))
+                    ui.final(orchestrator.run_task(value.strip()), status=getattr(orchestrator, "_last_harness_status", None))
             except ValueError as exc:
                 ui.event('error', str(exc))
         elif command == "/clear":
@@ -2902,13 +3409,69 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
             print(json.dumps(orchestrator.settings.as_dict(), ensure_ascii=False, indent=2))
         elif command == "/agents":
             print("\n".join(f"{name:22} {orchestrator.role_title(name)}" for name in ROLES))
+        elif command == "/capabilities":
+            print(json.dumps(capabilities(get_workspace(), RUNS), ensure_ascii=False, indent=2))
+        elif command == "/plan":
+            print(json.dumps(work_plan(value, get_workspace(), True, orchestrator.settings.privacy_profile),
+                             ensure_ascii=False, indent=2))
+        elif command in {"/causes", "/trust-memory", "/queue", "/code-map"}:
+            profile = orchestrator.settings.privacy_profile
+            if command == "/queue":
+                data = list(TaskQueue(get_workspace(), profile, RUNS).jobs())
+            elif command == "/code-map":
+                data = code_map(get_workspace(), value, profile)
+            else:
+                data = reliability_report(Continuity(LongMemory(get_workspace(), profile), get_workspace(), profile), value, dependencies=command == "/causes")
+                if command == "/causes":
+                    data = data["clusters"]
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        elif command in {"/impact", "/distill"}:
+            try:
+                archive = LongMemory(get_workspace(), orchestrator.settings.privacy_profile)
+                book = Continuity(archive, get_workspace(), orchestrator.settings.privacy_profile)
+                result = Decisions(book).impact(value.strip()) if command == "/impact" else distill(book)
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                ui.event("warn", str(exc))
+        elif command == "/knowledge":
+            archive = LongMemory(get_workspace(), orchestrator.settings.privacy_profile)
+            book = Continuity(archive, get_workspace(), orchestrator.settings.privacy_profile)
+            print(json.dumps(book.knowledge(value), ensure_ascii=False, indent=2))
+        elif command == "/graph":
+            print(json.dumps(project_graph(get_workspace(), value, orchestrator.settings.privacy_profile), ensure_ascii=False, indent=2))
+        elif command == "/live":
+            try:
+                observe(get_workspace(), RUNS, value.strip())
+            except (OSError, ValueError) as exc:
+                ui.event("warn", str(exc))
+        elif command == "/recall":
+            archive = LongMemory(get_workspace(), orchestrator.settings.privacy_profile)
+            print(json.dumps(archive.search(value, include_incomplete=True), ensure_ascii=False, indent=2))
+        elif command == "/performance":
+            print("\n".join(performance(get_workspace(), RUNS, orchestrator.resource_probe(), ui.language)))
+        elif command == "/memory":
+            print(project_memory(get_workspace(), RUNS, orchestrator.settings.privacy_profile) or "{}")
+        elif command == "/remember":
+            try:
+                print(decisions(get_workspace(), value)[-1])
+            except (ValueError, OSError) as exc:
+                ui.event("error", str(exc))
         elif command == "/models":
-            _print_models(orchestrator)
+            try:
+                _print_models(orchestrator)
+            except RuntimeError as exc:
+                ui.event("warn", str(exc))
         elif command == "/recommend-model":
             print(json.dumps(model_recommendation(), ensure_ascii=False, indent=2))
         elif command == "/model":
             if value.strip():
-                orchestrator.settings.model = value.strip()
+                try:
+                    orchestrator.select_model(value)
+                    orchestrator.settings.auto_model = False
+                    orchestrator.explicit_model = True
+                except ValueError as exc:
+                    ui.event("error", str(exc))
+                    continue
                 ui.event("ok", ui.t(f"Aktif model: {value.strip()}", f"Active model: {value.strip()}"))
             else:
                 ui.event("warn", ui.t("Kullanım: /model MODEL", "Usage: /model MODEL"))
@@ -2983,7 +3546,7 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
                 ui.event("error", str(exc))
         elif command == "/resume":
             try:
-                ui.final(orchestrator.resume(value.strip() or None))
+                ui.final(orchestrator.resume(value.strip() or None), status=getattr(orchestrator, "_last_harness_status", None))
             except (RuntimeError, ValueError, TimeoutError) as exc:
                 ui.event("error", str(exc))
             except KeyboardInterrupt:
@@ -2993,7 +3556,7 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
                 ui.event("warn", ui.t("Kullanım: /new GÖREV", "Usage: /new TASK"))
             else:
                 try:
-                    ui.final(orchestrator.run_task(value.strip()))
+                    ui.final(orchestrator.run_task(value.strip()), status=getattr(orchestrator, "_last_harness_status", None))
                 except (RuntimeError, ValueError, TimeoutError) as exc:
                     ui.event("error", str(exc))
         elif command == "/hybrid":
@@ -3003,14 +3566,14 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
                 ui.event("warn", ui.t("Kullanım: /hybrid GÖREV", "Usage: /hybrid TASK"))
             else:
                 try:
-                    ui.final(orchestrator.run_task(value.strip(), allow_cloud=True))
+                    ui.final(orchestrator.run_task(value.strip(), allow_cloud=True), status=getattr(orchestrator, "_last_harness_status", None))
                 except (RuntimeError, ValueError, TimeoutError) as exc:
                     ui.event("error", str(exc))
         elif command.startswith("/"):
             ui.event("warn", ui.t("Bilinmeyen komut; /help yazın", "Unknown command; type /help"))
         else:
             try:
-                ui.final(orchestrator.run_task(task))
+                ui.final(orchestrator.run_task(task), status=getattr(orchestrator, "_last_harness_status", None))
             except (RuntimeError, ValueError, TimeoutError) as exc:
                 ui.event("error", str(exc))
             except KeyboardInterrupt:
@@ -3019,8 +3582,10 @@ def command_shell(orchestrator: Orchestrator, ui: TerminalUI, return_to_menu: bo
 
 
 def _print_models(orchestrator: Orchestrator) -> None:
-    for name in orchestrator.model_names():
-        print(("* " if name == orchestrator.settings.model else "  ") + name)
+    for name, detail in orchestrator.model_choices():
+        print(("* " if name == orchestrator.settings.model else "  ") + name + "  · " + detail)
+        for line in score_lines(name, orchestrator.settings.language):
+            print("    " + line)
 
 
 def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashboard) -> None:
@@ -3030,7 +3595,7 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
             (tx("Yeni görev başlat", "Start a new task"), tx("Tek prompt · kalıcı kod oturumu · üret, test et, düzelt", "One prompt · persistent coding session · build, test, repair")),
             (tx("Çalışma klasörü seç", "Select working directory"), tx("Ajanların okuyup yazacağı proje klasörü", "Project directory agents can read and write")),
             (tx("Göreve devam et", "Resume a task"), tx("Checkpoint'ten uzun bir çalışmayı sürdür", "Continue a long-running task from its checkpoint")),
-            (tx("Model ve parametreler", "Model and parameters"), tx("Aktif Ollama modeli, num_ctx, sıcaklık ve düşünme modu", "Active Ollama model, num_ctx, temperature, and thinking mode")),
+            (tx("Model ve parametreler", "Model and parameters"), tx("Ollama ve LM Studio modelleri, bağlam ve üretim ayarları", "Ollama and LM Studio models, context and generation settings")),
             (tx("Çalışma modu ve profil", "Execution mode and profile"), tx("Auto, solo veya isteğe bağlı orkestra; eski profil ayarları", "Auto, solo, or optional orchestra; legacy profile settings")),
             (tx("Komut ekranı", "Command screen"), tx("Metin komutları ve hızlı görev girişi", "Text commands and quick task entry")),
             (tx("Sistem durumu", "System status"), tx("Model, oturum, internet ve güvenlik ayarları", "Model, session, network, and safety settings")),
@@ -3039,7 +3604,7 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
             (tx("Çıkış", "Exit"), tx("MODAI'ı kapat", "Close MODAI")),
         ]
         footer = [
-            f"MODEL  {orchestrator.settings.model} · num_ctx {orchestrator.settings.context_size}",
+            f"MODEL  {'AUTO · ' if orchestrator.settings.auto_model else ''}{orchestrator.settings.model} · num_ctx {orchestrator.settings.context_size}",
             tx("KLASÖR", "FOLDER") + f" {get_workspace()}",
             tx("MOD", "MODE") + f"   {orchestrator.settings.harness_mode} · {tx('kalıcı kodlayıcı', 'persistent coder')} · " + tx(
                 f"internet {'açık' if orchestrator.settings.internet_enabled else 'kapalı'}",
@@ -3063,13 +3628,13 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
                         "Tek-prompt yerel çalışma başladı · yazma yetkisi: açık",
                         "One-prompt local run started · write permission: enabled",
                     ))
-                    ui.final(orchestrator.run_task(task, write_allowed=True, allow_cloud=False))
+                    ui.final(orchestrator.run_task(task, write_allowed=True, allow_cloud=False), status=getattr(orchestrator, "_last_harness_status", None))
                 except (RuntimeError, ValueError, TimeoutError) as exc:
                     ui.event("error", str(exc))
                 except KeyboardInterrupt:
                     print()
                 dashboard.message(
-                    tx("TAMAMLANDI", "COMPLETED"),
+                    tx("OTURUM", "SESSION"),
                     [tx("Ana menüye dönmek için Enter'a basın.", "Press Enter to return to the main menu.")],
                 )
         elif choice == 1:
@@ -3089,30 +3654,48 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
             if run_choice is not None:
                 dashboard.clear()
                 try:
-                    ui.final(orchestrator.resume(runs[run_choice]["id"]))
+                    ui.final(orchestrator.resume(runs[run_choice]["id"]), status=getattr(orchestrator, "_last_harness_status", None))
                 except (RuntimeError, ValueError, TimeoutError) as exc:
                     ui.event("error", str(exc))
                 except KeyboardInterrupt:
                     print()
                 dashboard.message(
-                    tx("TAMAMLANDI", "COMPLETED"),
+                    tx("OTURUM", "SESSION"),
                     [tx("Ana menüye dönmek için Enter'a basın.", "Press Enter to return to the main menu.")],
                 )
         elif choice == 3:
             try:
-                models = orchestrator.model_names()
-                recommended = str(model_recommendation()["recommended"]["name"])
-                model_options = [(
-                    name,
-                    " · ".join(filter(None, [
-                        tx("aktif", "active") if name == orchestrator.settings.model else "",
-                        tx("donanım için önerilen", "recommended for this hardware") if name == recommended else "",
-                    ])),
-                ) for name in models]
+                models = orchestrator.model_choices()
+                recommended = recommend_model(detect_hardware()).name
+                model_options = []
+                for name, detail in models:
+                    if name == orchestrator.settings.model:
+                        detail += " · " + tx("aktif", "active")
+                    if name == recommended:
+                        detail += " · " + tx("donanım için önerilen", "recommended for this hardware")
+                    scores = score_lines(name, ui.language)
+                    if scores:
+                        detail = [detail, *scores]
+                    model_options.append((name, detail))
                 model_options.append((
                     tx("Model parametrelerini düzenle", "Edit model parameters"),
-                    f"num_ctx {orchestrator.settings.context_size} · temperature {orchestrator.settings.temperature:g} · think {'on' if orchestrator.settings.think else 'off'}",
+                    f"num_ctx {orchestrator.settings.context_size} · temperature {orchestrator.settings.temperature:g}",
                 ))
+                model_options.append((
+                    tx("Seçili modeli varsayılan yap", "Save selected model as default"),
+                    orchestrator.settings.model,
+                ))
+                settings = orchestrator.settings
+                off = tx("Kapalı", "Off")
+                model_options.extend([
+                    (tx("Göreve göre otomatik seçim", "Auto-select by task"), "AUTO" if settings.auto_model else off),
+                    (tx("Yedek kodlayıcı", "Fallback coder"), settings.fallback_model or off),
+                    (tx("Bağımsız inceleme", "Independent review"), settings.review_model or off),
+                    (tx("Proje performansı", "Project performance"), str(get_workspace())),
+                    (tx("Dinamik LM Studio yükleme", "Dynamic LM Studio loading"), "ON" if settings.dynamic_load else off),
+                    (tx("Uzun süreli bellek", "Long-term memory"), "ON" if settings.long_memory else off),
+                    (tx("Başarısız doğrulamada geri al", "Rollback on failed verification"), "ON" if settings.auto_rollback else off),
+                ])
                 model_choice = dashboard.choose(
                     tx("YEREL MODEL", "LOCAL MODEL"),
                     model_options,
@@ -3121,9 +3704,30 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
                 if model_choice is not None:
                     if model_choice == len(models):
                         edit_model_parameters(orchestrator, ui, dashboard)
+                    elif model_choice == len(models) + 1:
+                        save_model_settings({name: getattr(settings, name) for name in
+                                             ("model", "auto_model", "fallback_model", "review_model",
+                                              "dynamic_load", "long_memory", "auto_rollback")})
+                    elif model_choice == len(models) + 2:
+                        settings.auto_model = not settings.auto_model
+                        orchestrator.explicit_model = False
+                    elif model_choice in (len(models) + 3, len(models) + 4):
+                        field = "fallback_model" if model_choice == len(models) + 3 else "review_model"
+                        selected = dashboard.choose(model_options[model_choice][0],
+                                                    [(off, "")] + models, show_logo=False)
+                        if selected is not None:
+                            setattr(settings, field, models[selected - 1][0] if selected else "")
+                    elif model_choice == len(models) + 5:
+                        dashboard.message(model_options[model_choice][0], performance(
+                            get_workspace(), RUNS, orchestrator.resource_probe(), ui.language))
+                    elif model_choice >= len(models) + 6:
+                        field = ("dynamic_load", "long_memory", "auto_rollback")[model_choice - len(models) - 6]
+                        setattr(settings, field, not getattr(settings, field))
                     else:
-                        orchestrator.settings.model = models[model_choice]
-            except RuntimeError as exc:
+                        orchestrator.select_model(models[model_choice][0])
+                        settings.auto_model = False
+                        orchestrator.explicit_model = True
+            except (OSError, RuntimeError, ValueError) as exc:
                 dashboard.message(tx("MODEL HATASI", "MODEL ERROR"), [str(exc)])
         elif choice == 4:
             profile_names = list(PROFILES)
@@ -3194,7 +3798,54 @@ def dashboard_loop(orchestrator: Orchestrator, ui: TerminalUI, dashboard: Dashbo
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="MODAI persistent local coding and agent harness")
     parser.add_argument("task", nargs="*", help="Görev; verilmezse ok tuşlu ana sayfa açılır")
-    parser.add_argument("--model", help="Bu çalıştırmada kullanılacak yerel Ollama modeli")
+    queue = parser.add_mutually_exclusive_group()
+    queue.add_argument("--enqueue", action="store_true", help="Görevi proje kuyruğuna kaydet")
+    queue.add_argument("--queue", action="store_true", help="Kalıcı görev kuyruğunu göster")
+    queue.add_argument("--queue-run", type=int, metavar="N", help="Sıradaki en fazla N görevi ayrı Git kopyalarında çalıştır")
+    queue.add_argument("--queue-skip", metavar="ID", help="Kuyruktaki görevi atla, dosyaları koru")
+    parser.add_argument("--trust-memory", nargs="?", const="", metavar="QUERY", help="Bellek güvenilirliği ve test kanıtları")
+    parser.add_argument("--causes", nargs="?", const="", metavar="QUERY", help="Tekrarlayan hata, dosya ve onarım bağlantıları")
+    parser.add_argument("--code-map", metavar="QUERY", help="İşleve göre yerel kaynak kod araması")
+    parser.add_argument("--acceptance", metavar="FILE.py:FUNCTION", help="Görevden sabit Python kabul örnekleri çıkar")
+    parser.add_argument("--oracle", choices=sorted(ORACLES), help="Beklenen çıktıyı hesaplayan yerel kural")
+    parser.add_argument("--counterexamples", action="store_true", help="Yerel ajanla ek sınır girdileri üret")
+    parser.add_argument("--simulate", nargs="+", metavar="FILE", help="Değişiklik öncesi bağımlılık ve test etkisi")
+    parser.add_argument("--review-conflicts", action="store_true", help="Çelişkili notları yerel modelle incele")
+    parser.add_argument("--dynamic-context", action="store_true", help="Görev için 2K, 4K veya 8K bağlam seç")
+    parser.add_argument("--distill", action="store_true", help="Bellekteki tekrarları, çelişkileri ve güncel kararları göster")
+    parser.add_argument("--alternatives", type=int, choices=(2, 3), help="Sırayla izole çözümler üret, yamaları yeniden test et")
+    parser.add_argument("--decision", nargs=2, metavar=("KEY", "TEXT"), help="Sürümlü proje kararı kaydet")
+    parser.add_argument("--affects", action="append", metavar="PATH", help="Kararın etkilediği dosya veya klasör")
+    parser.add_argument("--depends-on", action="append", metavar="KEY", help="Üst karar")
+    parser.add_argument("--impact", metavar="KEY", help="Karardan etkilenen modüller ve testler")
+    parser.add_argument("--independent-review", action="store_true", help="Aynı yerel modelle ayrı, araçsız son inceleme")
+    parser.add_argument("--protect-tests", action="store_true", help="Mevcut test ve yapılandırmaları koru")
+    parser.add_argument("--adaptive-resources", action="store_true", help="Bağlam ve yanıt bütçesini her tur ayarla")
+    parser.add_argument("--isolate", action="store_true", help="Temiz Git HEAD kopyasında çalış ve doğrulanmış yama üret")
+    parser.add_argument("--autonomous", action="store_true", help="İlerleme veya geçici bellek baskısında sınırlı yerel devam")
+    parser.add_argument("--cycles", type=int, default=3, help="Otonom ek deneme bütçesi (1–12)")
+    parser.add_argument("--capabilities", action="store_true", help="Proje için dil ve görev bazlı model sonuçları")
+    parser.add_argument("--remember-architecture", metavar="NOTE", help="Mimari karar kaydet")
+    parser.add_argument("--remember-module", nargs=2, metavar=("PATH", "NOTE"), help="Modül kararı kaydet")
+    parser.add_argument("--knowledge", nargs="?", const="", help="Kararlar, günlük ve doğrulanmış onarımlar")
+    parser.add_argument("--semantic", action="store_true", help="Yerel Nomic ile kararları anlam benzerliğine göre getir")
+    parser.add_argument("--plan", action="store_true", help="Model çağırmadan görev adımlarını göster")
+    parser.add_argument("--decompose", action="store_true", help="Görevi izlenebilir adımlara böl")
+    parser.add_argument("--long-memory", action="store_true", help="Yerel oturum belleğini etkinleştir")
+    parser.add_argument("--recall", metavar="QUERY", help="Bu projenin yerel geçmişinde ara")
+    parser.add_argument("--graph", nargs="?", const="", help="Tanımlar ve yerel bağımlılıklar")
+    parser.add_argument("--live", nargs="?", const="", metavar="RUN_ID", help="Görevi ikinci terminalden izle")
+    parser.add_argument("--dynamic-load", action="store_true", help="LM Studio modellerini tek tek yükle ve boşalt")
+    parser.add_argument("--low-memory", action="store_true", help="Tek LM Studio yuvası, en fazla 8192 bağlam, çevrimdışı")
+    parser.add_argument("--auto-rollback", action="store_true", help="Doğrulama başarısızlığında son kontrol noktasına dön")
+    parser.add_argument("--explain-model", action="store_true", help="Model seçim kanıtını görev çalıştırmadan göster")
+    parser.add_argument("--auto-model", action="store_true", help="Görev türüne göre ölçülmüş yerel modeli seç")
+    parser.add_argument("--fallback-model", help="Tekrarlanan hatalarda ikinci yerel kodlayıcı")
+    parser.add_argument("--review-model", help="Orkestrada bağımsız yerel inceleme modeli")
+    parser.add_argument("--performance", action="store_true", help="Proje performansını göster")
+    parser.add_argument("--memory", action="store_true", help="Proje bağlamını göster")
+    parser.add_argument("--remember", help="Bu proje için yerel karar kaydet")
+    parser.add_argument("--model", help="Ollama modeli veya lmstudio:MODEL_KİMLİĞİ")
     parser.add_argument('--doctor', action='store_true', help='Real local model and environment diagnostics')
     parser.add_argument('--skills', action='store_true', help='List available domain skills and diagnostics')
     parser.add_argument('--skill', action='append', default=[], help='Force a domain skill (repeatable, maximum 3)')
@@ -3248,8 +3899,58 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         settings = load_settings()
+        if args.queue_run is not None:
+            if not args.allow_write or not 1 <= args.queue_run <= 100 or args.task or args.resume is not None:
+                raise ValueError("Use --queue-run N --allow-write (1–100), without a new task or --resume")
+            args.isolate = args.protect_tests = args.long_memory = True
+            settings.internet_enabled = settings.cloud_enabled = False
+        if args.queue_run is not None and (args.alternatives or args.acceptance or args.allow_cloud):
+            raise ValueError("Configure acceptance when adding the task to the local queue")
+        if args.enqueue and (args.alternatives or args.resume is not None or args.read_only):
+            raise ValueError("Enqueue a single new coding task")
+        if (args.counterexamples or args.oracle) and not args.acceptance:
+            raise ValueError("Specify --acceptance FILE.py:FUNCTION")
+        if args.acceptance:
+            if args.resume is not None or not args.task:
+                raise ValueError("Acceptance cases are frozen on a new task. Resume without --acceptance.")
+            args.protect_tests = True
+        if (args.affects or args.depends_on) and not args.decision:
+            raise ValueError("--affects and --depends-on require --decision KEY TEXT")
+        if args.enqueue and args.task == ["doctor"]:
+            raise ValueError("doctor is a diagnostic command")
+        if args.enqueue and not args.task:
+            raise ValueError("Provide a task with --enqueue")
+        if args.alternatives:
+            if not args.task or not args.allow_write or args.read_only or args.resume is not None:
+                raise ValueError("--alternatives needs a new task and --allow-write")
+            args.isolate = args.protect_tests = args.decompose = True
+            settings.internet_enabled = settings.cloud_enabled = False
+        if not 1 <= args.cycles <= 12:
+            raise ValueError("--cycles must be 1–12")
+        if args.autonomous:
+            settings.internet_enabled = settings.cloud_enabled = False
+        if args.long_memory or args.low_memory or args.semantic or args.autonomous or args.independent_review:
+            settings.long_memory = True
+        if args.dynamic_context:
+            args.adaptive_resources = True
+        if args.dynamic_load or args.low_memory:
+            settings.dynamic_load = True
+        if args.auto_rollback:
+            settings.auto_rollback = True
+        if args.low_memory:
+            settings.internet_enabled = False
+            settings.cloud_enabled = False
+            settings.orchestra_resource_profile = "balanced"
+            args.context_size = min(args.context_size or settings.context_size, 8192)
+            args.model_max_output_tokens = min(args.model_max_output_tokens or settings.model_max_output_tokens, 2048)
         if args.model:
             settings.model = args.model
+            settings.auto_model = False
+        elif args.auto_model:
+            settings.auto_model = True
+        for name in ("fallback_model", "review_model"):
+            if getattr(args, name) is not None:
+                setattr(settings, name, getattr(args, name))
         if args.workspace:
             requested_workspace = Path(args.workspace).expanduser()
             if not requested_workspace.is_dir():
@@ -3270,6 +3971,8 @@ def main(argv: list[str] | None = None) -> int:
             settings.execution_mode = args.execution_mode
         if args.full_orchestra:
             settings.full_orchestra = True
+        if settings.full_orchestra and (settings.dynamic_load or settings.auto_rollback or settings.long_memory or args.isolate or args.decompose or args.protect_tests or args.adaptive_resources):
+            raise ValueError("Dynamic loading, checkpoints and long memory require the coding harness. Disable --full-orchestra.")
         if args.mode:
             settings.harness_mode = args.mode
         if args.no_visual_review:
@@ -3301,6 +4004,18 @@ def main(argv: list[str] | None = None) -> int:
             settings, event=ui.event, cloud_budget_handler=ui.request_cloud_budget,
         )
         orchestrator.forced_skills = args.skill[:3]
+        orchestrator.explicit_model = bool(args.model)
+        orchestrator.low_memory = args.low_memory
+        orchestrator.accept_target, orchestrator.oracle = args.acceptance, args.oracle
+        orchestrator.counterexamples = args.counterexamples
+        orchestrator.independent = args.independent_review
+        orchestrator.protect_tests = args.protect_tests
+        orchestrator.adaptive = args.adaptive_resources
+        orchestrator.dynamic_context = args.dynamic_context
+        orchestrator.isolate = args.isolate
+        orchestrator.autonomous = args.cycles if args.autonomous else 0
+        orchestrator.decompose = args.decompose or args.autonomous
+        orchestrator.semantic = args.semantic
         if args.profile:
             orchestrator.apply_profile(args.profile)
         for name in (
@@ -3313,7 +4028,98 @@ def main(argv: list[str] | None = None) -> int:
             if value is not None:
                 setattr(orchestrator.settings, name, value)
         orchestrator.settings.validate()
-        if args.compact is not None:
+        if args.enqueue or args.queue or args.queue_skip or args.queue_run is not None:
+            queue = TaskQueue(get_workspace(), settings.privacy_profile, RUNS)
+            if args.enqueue:
+                task = " ".join(args.task)
+                if args.acceptance:
+                    compile_contract(get_workspace(), args.acceptance, task, settings.privacy_profile,
+                                     args.oracle, args.counterexamples)
+                data = queue.add(task, dict(target=args.acceptance, oracle=args.oracle,
+                                           counterexamples=args.counterexamples, independent=args.independent_review))
+            elif args.queue_run is not None:
+                data = queue.drain(orchestrator, args.queue_run)
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+                return int(any(job["status"] != "completed" for job in data))
+            elif args.queue_skip:
+                data = queue.skip(args.queue_skip)
+            else:
+                data = list(queue.jobs())
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        elif args.trust_memory is not None or args.causes is not None:
+            archive = LongMemory(get_workspace(), settings.privacy_profile)
+            book = Continuity(archive, get_workspace(), settings.privacy_profile)
+            data = reliability_report(book, args.causes or args.trust_memory or "", dependencies=args.causes is not None)
+            print(json.dumps(data["clusters"] if args.causes is not None else data, ensure_ascii=False, indent=2))
+        elif args.code_map is not None:
+            print(json.dumps(code_map(get_workspace(), args.code_map, settings.privacy_profile,
+                                      settings if args.semantic else None, ui.event), ensure_ascii=False, indent=2))
+        elif args.explain_model:
+            if not args.task:
+                raise ValueError("Provide a task with --explain-model")
+            orchestrator.settings.auto_model = not args.model
+            print(json.dumps(orchestrator._model_plan(" ".join(args.task), not args.read_only, quiet=True),
+                             ensure_ascii=False, indent=2))
+        elif args.simulate:
+            print(json.dumps(simulate(get_workspace(), args.simulate, settings.privacy_profile),
+                             ensure_ascii=False, indent=2))
+        elif args.distill or args.review_conflicts:
+            archive = LongMemory(get_workspace(), settings.privacy_profile)
+            summary = distill(Continuity(archive, get_workspace(), settings.privacy_profile))
+            if args.review_conflicts and summary["conflicts"]:
+                if not isinstance(orchestrator.client, LMStudioClient):
+                    raise ValueError("Use --model lmstudio:MODEL to review conflicts locally")
+                slot = ModelSlot(settings.lmstudio_host, settings.model_timeout_seconds, ui.event)
+                try:
+                    runtime = LocalInferenceScheduler(orchestrator._harness_runtime(2048),
+                        prepare=lambda: slot.activate(orchestrator.client, settings.model, 2048))
+                    summary["questions"] = review_conflicts(runtime, summary)
+                finally:
+                    slot.close()
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        elif args.decision or args.impact:
+            archive = LongMemory(get_workspace(), settings.privacy_profile)
+            graph = Decisions(Continuity(archive, get_workspace(), settings.privacy_profile))
+            result = (graph.save(*args.decision, args.affects, args.depends_on)
+                      if args.decision else graph.impact(args.impact))
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif args.capabilities:
+            print(json.dumps(capabilities(get_workspace(), RUNS), ensure_ascii=False, indent=2))
+        elif args.plan:
+            if not args.task:
+                raise ValueError("Provide a task with --plan")
+            print(json.dumps(work_plan(" ".join(args.task), get_workspace(), not args.read_only,
+                                       settings.privacy_profile), ensure_ascii=False, indent=2))
+        elif args.knowledge is not None or args.remember_module or args.remember_architecture is not None:
+            archive = LongMemory(get_workspace(), settings.privacy_profile)
+            book = Continuity(archive, get_workspace(), settings.privacy_profile)
+            if args.remember_module:
+                print(book.remember(*args.remember_module))
+            elif args.remember_architecture is not None:
+                print(book.remember("architecture", args.remember_architecture))
+            else:
+                summary = book.knowledge(args.knowledge)
+                if args.semantic and args.knowledge:
+                    try:
+                        summary["semantic"] = semantic_search(settings, args.knowledge, book.documents(), ui.event)
+                    except (OSError, RuntimeError, ValueError, httpx.HTTPError, KeyError, TypeError) as exc:
+                        summary["semantic_warning"] = redact(str(exc))[:160]
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+        elif args.live is not None:
+            observe(get_workspace(), RUNS, args.live)
+        elif args.graph is not None:
+            print(json.dumps(project_graph(get_workspace(), args.graph, settings.privacy_profile), ensure_ascii=False, indent=2))
+        elif args.recall is not None:
+            archive = LongMemory(get_workspace(), settings.privacy_profile)
+            print(json.dumps({**archive.stats(), "hits": archive.search(args.recall, include_incomplete=True)},
+                             ensure_ascii=False, indent=2))
+        elif args.performance:
+            print("\n".join(performance(get_workspace(), RUNS, orchestrator.resource_probe(), settings.language)))
+        elif args.remember is not None:
+            print(decisions(get_workspace(), args.remember)[-1])
+        elif args.memory:
+            print(project_memory(get_workspace(), RUNS, settings.privacy_profile) or "{}")
+        elif args.compact is not None:
             print(json.dumps(orchestrator.compact_session(args.compact or None), ensure_ascii=False, indent=2))
         elif args.session is not None:
             print(json.dumps(orchestrator.session_info(args.session or None), ensure_ascii=False, indent=2))
@@ -3323,6 +4129,21 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({
                 'id': directory.name, 'status': state.get('status'), 'phase': state.get('phase'),
                 'workspace': state.get('workspace'), 'usage': state.get('usage'),
+                'checkout': state.get('checkout'), 'patch': state.get('patch'),
+                'cycles_used': state.get('cycles_used', 0), 'cycles_left': state.get('cycles_left', 0),
+                'initial_acceptance': state.get('initial_acceptance'),
+                'impact_preview': state.get('impact_preview'), 'reduced_failure': state.get('reduced_failure'),
+                'context_budget': state.get('context_budget'), 'peak_context': state.get('peak_context'),
+                'decision_rules': state.get('decision_rules'), 'memory_conflicts': state.get('memory_conflicts'),
+                'independent_review': state.get('independent'), 'protected_files': len(state.get('test_baseline', {})),
+                'strategy': state.get('strategy'),
+                'work_plan': state.get('work_plan'), 'semantic_hits': state.get('semantic_hits'),
+                'activity': state.get('activity'), 'long_memory': state.get('long_memory'),
+                'rollback': state.get('rollback'), 'dynamic_load': state.get('dynamic_load'),
+                'model_plan': state.get('model_plan'), 'elapsed_seconds': state.get('elapsed_seconds'),
+                'model': state.get('model'), 'mode': state.get('mode', 'legacy'),
+                'changed_paths': state.get('changed_paths', []),
+                'verification': state.get('verification', state.get('artifact_status', {})),
                 'artifact_status': state.get('artifact_status'), 'efficiency': state.get('efficiency'),
                 'write_allowed': state.get('write_allowed'), 'write_permission_source': state.get('write_permission_source', 'unknown'),
                 'visual_review': state.get('visual_review'), 'blocking_issues': state.get('blocking_issues', []),
@@ -3343,6 +4164,10 @@ def main(argv: list[str] | None = None) -> int:
             status = getattr(orchestrator, "_last_harness_status", None)
             ui.final(answer, status=status)
             return 0 if status in (None, "completed") else 1
+        elif args.alternatives:
+            report = compare(orchestrator, get_workspace(), " ".join(args.task), args.alternatives)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0 if report["selected"] else 1
         elif args.task:
             if args.allow_cloud and not orchestrator.settings.cloud_enabled:
                 raise ValueError("--allow-cloud için önce ana menüden veya /cloud setup ile bulut sağlayıcısını yapılandırın")
@@ -3358,7 +4183,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             command_shell(orchestrator, ui)
         return 0
-    except (OSError, RuntimeError, ValueError, TimeoutError, json.JSONDecodeError) as exc:
+    except (OSError, RuntimeError, ValueError, TimeoutError, json.JSONDecodeError, sqlite3.Error, httpx.HTTPError) as exc:
         print(f"HATA: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
