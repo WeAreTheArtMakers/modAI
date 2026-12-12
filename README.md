@@ -77,7 +77,7 @@ Depo kökünde aşağıdaki komutu çalıştır. Model adlarını `modai --list-
   --model 'lmstudio:MODEL_A' --model 'lmstudio:MODEL_B' --repeat 3
 ```
 
-Her denemede ajan yeni bir klasörde aynı Python hatasını onarır. Başlangıçta birbirine yalnızca uçlarından değen aralıklar yanlışlıkla birleşir. Başarılı sayılmak için ajan oturumu tamamlanmalı, proje testleri geçmeli, özgün test dosyası korunmalı ve düzeltilen kod çalışma klasörünün dışındaki ek örneklerde doğru sonucu üretmelidir. İnternet ve bulut bu denemelerde kapalıdır.
+Her denemede ajan yeni bir klasörde aynı Python hatasını onarır. Başlangıçta birbirine yalnızca uçlarından değen aralıklar yanlışlıkla birleşir. Başarılı sayılmak için ajan oturumu tamamlanmalı, proje testleri geçmeli, özgün test dosyası korunmalı, görevin kapsamı dışında dosya eklenmemeli ve düzeltilen kod çalışma klasörünün dışındaki ek örneklerde doğru sonucu üretmelidir. İnternet ve bulut bu denemelerde kapalıdır.
 
 Terminalde yolu gösterilen `summary.json` her model için başarı sayısını, toplam denemeyi ve başarılı denemelerin medyan süresini, ilk dosya değişikliğine kadar geçen süreyi ve yerel token kullanımını içerir. Modelleri seçerken önce kaç denemenin geçtiğine bak. Tek başarılı koşudan genel bir hız sıralaması çıkarmak için yeterli veri elde edilmez.
 

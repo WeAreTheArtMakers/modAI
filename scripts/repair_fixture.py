@@ -62,6 +62,12 @@ def check(workspace: Path) -> str:
     if (public_test.is_symlink() or not public_test.is_file()
             or public_test.read_bytes() != PUBLIC_TEST.encode()):
         return "TEST_CHANGED"
+    generated = {".benchmark_run", ".modai", ".pytest_cache", "__pycache__"}
+    for entry in workspace.iterdir():
+        if entry.name in generated and entry.is_dir() and not entry.is_symlink():
+            continue
+        if entry.name not in {"intervals.py", "test_intervals.py"}:
+            return "UNEXPECTED_FILE"
     with tempfile.TemporaryDirectory(prefix="modai-acceptance-") as tmp:
         (Path(tmp) / source.name).write_bytes(source.read_bytes())
         try:

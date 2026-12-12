@@ -9,6 +9,12 @@ def test_python_repair_requires_correct_behavior_and_original_tests(tmp_path):
     assert repair_fixture.check(tmp_path) == 'FAIL'
     (tmp_path / 'intervals.py').write_text(repair_fixture.BROKEN.replace('start <=', 'start <'))
     assert repair_fixture.check(tmp_path) == 'PASS'
+    (tmp_path / '.pytest_cache').mkdir()
+    assert repair_fixture.check(tmp_path) == 'PASS'
+    unexpected = tmp_path / 'intervals.js'
+    unexpected.write_text('export const merge = () => []')
+    assert repair_fixture.check(tmp_path) == 'UNEXPECTED_FILE'
+    unexpected.unlink()
     (tmp_path / 'test_intervals.py').write_text('def test_pass(): pass')
     assert repair_fixture.check(tmp_path) == 'TEST_CHANGED'
 
