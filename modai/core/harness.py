@@ -432,13 +432,14 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
         targets = [step["target"] for step in plan if step.get("target")]
         repair_request = (re.search(r"\b(?:fix|repair|debug|onar|düzelt)\w*\b", self.task, re.I)
                           and not re.search(r"\b(?:create|scaffold|oluştur|yeni)\w*\b", self.task, re.I))
-        existing = writable and (all((self.workspace / t).is_file() for t in targets)
-                                 if targets else bool(repair_request))
+        editing = repair_request or re.search(r"\b(?:edit|update|change|refactor|değiştir|güncelle|düzenle)\w*\b", self.task, re.I)
+        existing = writable and bool(editing) and all((self.workspace / t).is_file() for t in targets)
         edit_hint = ("IMPLEMENTATION PHASE\nExisting files. Use edit with a short, unique old substring "
                      "and its corrected replacement. Omit display line numbers. Make one edit per call. "
                      "If the relevant line was truncated, use a targeted grep or read. Do not rewrite whole files.")
         self._messages = self.session.messages() if resume else []
         resume_edit = False
+        previous_truncation = False
         if existing and not self.coding_tools.mutated_paths:
             for message in self._messages:
                 if message.get("role") == "user" and (message.get("content") == edit_hint or
@@ -471,6 +472,8 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
                 if message.get('skill'):
                     self.skill_messages[message['skill']] = message
             for record in self.session.iter_records():
+                if record.get("kind") == "empty_model_response":
+                    previous_truncation = record.get("data", {}).get("stop_reason") == "length"
                 if record.get('type') == 'skill' and str(record['name']).split(':', 1)[0] in self.skills.skills:
                     self.active_skills[record['name']] = record['hash']
         self._recall(include_current=resume)
@@ -515,6 +518,7 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
         _path_not_found_count: int = 0
         # v4.1.4: single-shot bootstrap rescue (length-truncation only).
         _bootstrap_rescue_attempted: bool = False
+        constant_attempted = False
         self._pre_mutation_stats = {
             "pre_mutation_tool_calls": 0,
             "discovery_successes": 0,
@@ -614,13 +618,32 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
 
             # ── Model call ────────────────────────────────────────────────────
             started_request = time.monotonic()
-            response, report, early_result = self._request_model(
-                _active_schemas, turns, report, completion_candidate)
-            self.last_latency = time.monotonic() - started_request
-            if early_result is not None:
-                return early_result
-
-            self._record_usage(response)
+            response = None
+            recovered_constants = False
+            can_recover = (existing and targets and _force_implementation and not constant_attempted
+                           and self.allow_project_commands and self.coding_tools.protected is not None
+                           and not self.coding_tools.mutated_paths and not _repair_mode
+                           and any(s["function"]["name"] == "edit" for s in _active_schemas)
+                           and not any(str(m.get("content", "")).startswith(("STEERING", "FOLLOW-UP"))
+                                       for m in self._messages if m.get("role") == "user"))
+            if can_recover and previous_truncation:
+                constant_attempted = True
+                from .constant_repair import propose
+                try:
+                    response = propose(self, targets, turns)
+                except Exception as exc:
+                    return self._timeout_result(exc, report, turns, completion_candidate=False)
+                if response:
+                    recovered_constants = True
+                    _repair_mode = True
+            if response is None:
+                response, report, early_result = self._request_model(
+                    _active_schemas, turns, report, completion_candidate)
+                self.last_latency = time.monotonic() - started_request
+                if early_result is not None:
+                    return early_result
+                self._record_usage(response)
+                previous_truncation = response.truncated and response.stop_reason == "length"
 
             # ── Empty response guard ──────────────────────────────────────────
             if not response.content.strip() and not response.tool_calls:
@@ -886,6 +909,12 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
                 if _repair_mode and _batch_has_mutation:
                     report = self._verify()
                     self.events.emit("repair_revalidation", verdict=report.verdict)
+                    if report.verdict == "PASS" and recovered_constants:
+                        from .project_history import TESTS
+                        if (not set(targets) <= self.coding_tools.mutated_paths or
+                                not any(c.name in TESTS and c.verdict == "PASS" for c in report.checks)):
+                            return self._result("needs_attention",
+                                "Constant edits require all target changes and a passing test.", report, turns)
                     if report.verdict == "PASS":
                         return self._result(
                             "completed",
@@ -979,7 +1008,9 @@ class CodingHarness(SkillPhase, BootstrapPhase, VerificationPhase, ModelPhase):
                     last_progress = current_progress
 
                 if stalled >= 2:
-                    if self.coding_tools.policy.capabilities.write:
+                    if existing:
+                        nudge_content = edit_hint
+                    elif self.coding_tools.policy.capabilities.write:
                         nudge_content = (
                             "NO-PROGRESS GUARD: you have been calling the same tool repeatedly "
                             "without writing any files. You must now call the write tool to create "

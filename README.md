@@ -211,6 +211,10 @@ Laboratuvar son Git sürümünden gerçek MODAI modüllerini geçici klasöre al
 
 Mevcut dosyalardaki onarım görevlerinde keşif sınırına gelindiğinde ajan kısa bir `edit` işlemi için yönlendirilir. Eksik satırları görmek için `read` ve `grep` kullanılabilir. Salt okunur bir görev bu aşamada yazma moduna geçmez.
 
+Yanıt uzunluk sınırında kesilirse, açıkça sayısal sabit düzenlemesi istenen görevler için ek bir kurtarma adımı vardır. Test koruması ve proje komutu izni açıkken en fazla üç Python dosyasında, dosya başına bir tam sayı değişikliği denenebilir. Model sadece satır konumu seçer. Kaynakta aranacak metni MODAI çıkarır ve yeni değerleri görevde verilen sayılarla sınırlar. Konumlar eşleşmezse düzenleme yapılmaz. Her hedefte değişiklik ve başarılı test gerekir.
+
+Aşağıdaki örnek görevde ilk deneme çıktı sınırına takıldı. Kayıtlı oturum sürdürülürken Gemma iki konumu seçti. Üretilen yamayı temiz bir kopyaya uyguladığımızda test dosyası değişmeden 18/20 olan sonuç 20/20 oldu. Bu tek örnekte değerler görevde açıkça verildi. Bu ölçüm yukarıdaki 100 çiftlik deneyden ayrıdır.
+
 Ajanın dosyaları kendisi okuyup yama üretmesini sınamak için ayrı bir örnek Git projesi oluştur. Hedef klasör yeni olmalı.
 
 ```bash

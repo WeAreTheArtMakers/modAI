@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from modai.security import sensitive_path
 
-FILE = re.compile(r"(?<![\w./-])(?:[\w.-]+/)*[\w-]+\.(?:tsx?|jsx?|mjs|py|go|rs|css|html|md|java|json|swift|rb|php|cpp|vue|sql)\b", re.I)
+FILE = re.compile(r"(?<![\w./-])(?:[\w.-]+/)*[\w-]+\.(?:tsx?|jsx?|mjs|py|go|rs|css|html|md|txt|csv|toml|ya?ml|java|json|swift|rb|php|cpp|vue|sql)\b", re.I)
 ACTION = re.compile(r"\b(?:fix|repair|create|implement|update|edit|add|change|write|refactor|modify|düzelt|onar|yaz|oluştur|güncelle|ekle|değiştir|uygula)\w*\b", re.I)
 NEGATIVE = re.compile(r"\b(?:avoid|except|without|never|oluşturma\w*|ekleme\w*|yazma\w*|do not|don't|keep|preserve|koru\w*|dokunma\w*|değiştirme\w*)\b", re.I)
 

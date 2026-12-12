@@ -288,3 +288,51 @@ def test_read_only_does_not_switch_to_write_after_discovery(root):
     request = agent.runtime.requests[2]
     assert "read" in {s["function"]["name"] for s in request["tools"]}
     assert "IMPLEMENTATION PHASE" not in str(request)
+
+
+def test_bounded_integer_recovery_reuses_normal_edit_and_verification(root):
+    from modai.core.harness import CodingHarness
+    from modai.models.fake import ScriptedRuntime
+    from modai.models.base import ToolCall
+    from modai.quality.independent import snapshot as baseline
+    (root / "a.py").write_text("timeout = 9\n")
+    (root / "b.py").write_text("retry = 3\n")
+    (root / "test_limits.py").write_text(
+        "import a,b\ndef test_limits(): assert (a.timeout,b.retry) == (12,4)\n")
+    agent = CodingHarness(runtime=ScriptedRuntime([
+        ModelResponse(tool_calls=[ToolCall("a", "read", {"path": "a.py"})]),
+        ModelResponse(tool_calls=[ToolCall("b", "read", {"path": "b.py"})]),
+        ModelResponse(stop_reason="length", truncated=True),
+        ModelResponse(content='{"value_12":1,"value_4":2}'),
+    ]), workspace=root, run_dir=root.parent/"recover", max_auto_skills=0,
+        task="Fix a.py and b.py. Set timeout to 12 and retry to 4. Edit only the constants.")
+    agent.coding_tools.protected = baseline(root, "guarded")
+    result = agent.run()
+    assert result.status == "completed", result.final
+    assert sorted(result.changed_paths) == ["a.py", "b.py"]
+    assert (root / "a.py").read_text() == "timeout = 12\n"
+    assert any(c["name"] == "pytest" and c["verdict"] == "PASS" for c in result.verification["checks"])
+
+
+def test_bounded_recovery_rejects_ambiguous_or_protected_sites(root):
+    from modai.core.constant_repair import choices, propose
+    from modai.tools.coding import CodingTools
+    from modai.tools.policy import Capabilities, ToolPolicy
+    (root/"x.py").write_text("timeout = 5\n")
+    tools = CodingTools(root, ToolPolicy(Capabilities(write=True)), root.parent/"logs")
+    task = "Fix x.py timeout constant to 10"
+    assert choices(tools, task, ["x.py"]) == ([], [])
+    tools.protected = {"x.py": "abc"}
+    assert choices(tools, task, ["x.py"]) == ([], [])
+    tools.protected = {}
+    runner = Mock(coding_tools=tools, task=task, budget={})
+    runner._model_calls = 0
+    for value in ["0", "2", "true", '"unsafe"']:
+        runner.runtime.generate.return_value = ModelResponse(content='{"value_10":'+value+'}')
+        assert propose(runner, ["x.py"], 1) is None
+    assert (root/"x.py").read_text() == "timeout = 5\n"
+
+
+def test_contract_accepts_file_before_sentence_period_without_matching_backup():
+    from modai.core.contracts import infer_contract
+    assert infer_contract("Fix a.py and lib/b.py. Do not touch c.py.bak").files == ["a.py", "lib/b.py"]
