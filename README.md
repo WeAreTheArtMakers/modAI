@@ -1,3 +1,6 @@
+> [!NOTE]
+> **MODAI development has moved to [modAI-local](https://github.com/WeAreTheArtMakers/modAI-local).** Start there for the [current installation guide](https://github.com/WeAreTheArtMakers/modAI-local#install-modai-on-macos), [latest release](https://github.com/WeAreTheArtMakers/modAI-local/releases/latest) and [6-minute project story](https://www.youtube.com/watch?v=yj7Tk1TapjE). The instructions below describe the earlier version.
+
 # MODAI — Local Coding & Agent Harness
 
 ```text
